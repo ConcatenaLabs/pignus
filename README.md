@@ -1355,3 +1355,115 @@ templates; `tests/test_v2.py` fails if the file is anything else.
 `tests/gen_web_vectors.py` regenerates the golden vectors the browser's Bitcoin
 and adaptor code pins itself to. Run it only when the Python it mirrors changes,
 in the same commit, and re-run `test_btc_web.mjs` and `test_adaptor_web.mjs`.
+
+## Developing
+
+### Covenants, vendored files, and vectors
+
+- **Do not write a second Python implementation of the covenant.** For version 1
+  loans, `pignus/compat.py` imports `test/functional/pignus_covenant.py` from
+  the node repository and verifies it against `pignus/vectors.json` before use.
+  For version 2 loans, `pignus/vault2.py` derives addresses through the vendored
+  mirror in `pignus/sequentia_contracts/`. Only browser code that cannot import
+  Python (`web/pignus.js`, `web/offer.js`, `web/repurchase.js`, `web/v2.js`,
+  `web/btc.js`, `web/adaptor.js`) carries a second implementation, pinned byte
+  for byte to golden vectors.
+- **Do not hand-edit vendored directories.** `pignus/sequentia_contracts/`
+  (version 2 vault, offer, threshold, and oracle bond templates plus the Python
+  address mirror, proven by `sequentia-contracts` harness tests `l1` and `l2`)
+  and `pignus/sequentia_oracle/` (attestation format reader and vectors from
+  `sequentia-oracle`) are each pinned by their `PIN.json` and checked in CI.
+  Update them only by pulling newer copies from the upstream repository and
+  updating `PIN.json`.
+- **Regenerating `pignus/vectors.json`:** only when the version 1 covenant
+  itself changes, in the same change as the node-repository commit that modifies
+  it:
+
+```
+cd <sequentia> && PYTHONPATH=test/functional \
+    python3 test/functional/gen_pignus_vectors.py > <pignus>/pignus/vectors.json
+```
+
+Re-run both repositories' test suites afterwards. A change to
+`pignus/vectors.json` without a corresponding covenant change in the node
+repository means the pinning has been broken.
+
+### Chain and composer invariants
+
+- **A node wallet's change is blinded.** Every input of a covenant transaction
+  must be explicit, and the wallet blinds change once it has ever held a blinded
+  coin. `select_funding()` therefore pays the wallet's own unconfidential
+  address the exact amount first. Do not work around a `short` error by passing
+  blinded coins through.
+- **Under water, output `2k+1` must not carry the collateral asset.** The
+  version 1 covenant's return probe treats any collateral-asset output at `2k+1`
+  as a return to the borrower and then demands the borrower's program. Both the
+  Python and browser composers place the fee output there; keep them in step.
+- **`borrower_ver` is part of an offer's address.** The take leaf rebuilds a
+  vault for a 20-byte (v0) or 32-byte (v1) borrower program, so omitting the
+  version when deriving an offer address makes the book disagree with the
+  browser for extension-wallet lenders.
+- **Version 2 state tracking.** Two vault rules allow the watcher to read a
+  vault's next state off the chain without decoding a witness: a successor owes
+  the old debt less what output `2k+1` paid the lender, and a liquidation's lock
+  time is its attestation's time. Keep `vault2.follow` in step with them.
+- **Native BTC collateral (Tier B):**
+  - The Bitcoin `RECLAIM` leaf (`SHA256 <h> EQUALVERIFY <borrower> CHECKSIGVERIFY
+    <lender> CHECKSIG`) deliberately binds both chains with a hashlock and an
+    ordinary pre-verified lender signature, not an adaptor signature. Nothing a
+    borrower can check proves that `SHA256(t) = h` and `t·G = T` refer to the
+    same `t`, so a lender publishing an unrelated `h` could claim repayment and
+    keep the collateral.
+  - Both Sequentia legs are signature-free (`build_hashlock_leaf` outputs in
+    `test/functional/pignus_covenant.py`). Browser wallet extensions can sign
+    their own inputs and a Bitcoin sighash, not a covenant leaf, so a leg
+    requiring a covenant signature cannot be settled from a browser.
+  - Adaptor signatures live in `pignus/dlc.py` only (the standalone
+    maturity-settlement library, wired into no command or page). SWK wasm's
+    `adaptorSign` implements a different scheme (for DEX swaps) and is not
+    interoperable with `pignus/adaptor.py`.
+  - Check `anchor_safe` before acting on a revealed secret `t`. The claim that
+    reveals `t` is a Sequentia transaction, and Sequentia reorgs when Bitcoin
+    reorgs; do not spend BTC on the strength of a `t` that a reorg could undo.
+
+### Safety invariants
+
+- **`verify_funding()` before signing, always.** Rebuild the vault address from
+  the terms, compare it to the funded output, and assert the internal key is
+  NUMS on every origination path.
+- **Verify attestations locally.** Never act on a price fetched over HTTP
+  without checking its signature against the vault's baked oracle key.
+- **Wait for buried funding.** Sequentia reorgs when Bitcoin reorgs. The watcher
+  reporting an undone funding as `GHOST` is expected behaviour, not a bug to
+  paper over.
+- **The oracle key signs only what it computed itself.** It signs format-1
+  attestations, format-2 digests, and seizure sighashes rebuilt from the loan in
+  a request. Never add a path that signs an arbitrary caller-supplied 32-byte
+  value, which could be a format-2 digest of a price nobody observed.
+- **Explicit amounts only.** The covenant asserts every introspected asset and
+  value prefix is `0x01`; refuse blinded outputs rather than guessing.
+- **Secrets.** Never commit oracle private keys, `wallet.dat`, RPC credentials,
+  `.env` files, or API tokens. Keep the oracle key file created mode `0600` and
+  re-checked on every start.
+
+### Testing and documentation
+
+- **Test refusals, not just successes.** New features land with tests proving
+  they refuse invalid cases (underpayment, redirected payouts, forged or
+  replayed attestations, one payment settling two loans).
+- **Run `tests/test_lifecycle.py`** after changing the daemon, the watcher, the
+  CLI, or `pignus/vault.py`: it exercises a full lifecycle against a live node,
+  oracle, and daemon, including an under-water seizure not covered by the node
+  repository's own covenant test.
+- **Keep [`docs/api.md`](docs/api.md) in sync.** Any HTTP endpoint added or
+  changed in `bin/pignusd` or `bin/pignus-oracle` must be updated in
+  `docs/api.md` in the same change, since the page, CLI, responder, and
+  liquidator all depend on it.
+- **Deployment:** see [`deploy/DEPLOY.md`](deploy/DEPLOY.md). The server pulls
+  from GitHub and runs from that checkout; do not edit source or copy binaries
+  onto it.
+- **Related design docs:** [`docs/pignus-design.md`](docs/pignus-design.md)
+  covers the trust surface, replay window, 64-bit bound, and collateral tiers;
+  `DESIGN.md` in the `openamp` and `opendamp` repositories covers Tiers C and D;
+  and `docs/simplicity-dex-covenant-offers-design.md` in `seqdex` documents the
+  output-map and self-replication techniques.
