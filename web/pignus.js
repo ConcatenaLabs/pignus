@@ -10,7 +10,7 @@
 // on the user's machine, from the terms the user was shown.
 //
 // It is therefore a SECOND implementation of the covenant, which the rest of
-// this project goes to some length to avoid -- see CLAUDE.md. That is
+// this project goes to some length to avoid -- see README.md. That is
 // deliberate here and only here, because a browser cannot import the Python
 // one, and it is why `selfTest()` pins every byte against the same
 // `vectors.json` the proven builder emits. Call it before deriving anything a
