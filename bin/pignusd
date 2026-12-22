@@ -221,11 +221,15 @@ from pignus.btc_collateral import (                 # noqa: E402
 # re-serialised on every write, so without a cap one script fills the file.
 MAX_BTC_OFFERS = 500
 BTC_DUST = 330
-# And how long a take that WAS signed holds one without the collateral ever
-# appearing. A lender has committed to a signed take, so it keeps its place --
-# but not for ever against a taker who never funded anything, or every lot of
-# every offer could be consumed for the cost of a few requests.
+# How long a signed take holds its lot before its pre-vault funding actually
+# appears on Bitcoin, and how long it holds it once the collateral IS on
+# Bitcoin waiting for confirmations and disbursement. An unbroadcast pre-vault
+# costs its caller nothing, so the unfunded window is short.
+BTC_UNFUNDED_SIGNED_TTL = 900
 BTC_SIGNED_TAKE_TTL = 6 * 3600
+# How many unfunded cross-chain takes (unsigned or signed without Bitcoin
+# funding observed) one client may hold at a time.
+MAX_BTC_UNFUNDED_PER_CLIENT = 4
 MAX_LOANS = 5000
 # How many registrations one client may have waiting to bury at once. A loan is
 # registered before its funding is confirmed, so a caller can hand the book a
@@ -703,6 +707,8 @@ class Service:
         # Which client registered which loan, so a flood of registrations that
         # never bury is charged to whoever made it. Swept as it is read.
         self._pending_by_client = {}
+        self._btc_takes_by_client = {}
+        self._btc_funding_checked = {}
         # A vault address is a pure function of the terms, and deriving one is
         # script assembly plus an EC tweak. /v1/loans renders every loan on
         # every fetch, so the derivations are kept.
@@ -1669,6 +1675,7 @@ class Service:
                                ("chain", self.refresh_chain),
                                ("chain-v2", self.v2.refresh),
                                ("bonds", self.refresh_bonds),
+                               ("btc-takes", self.refresh_btc_takes),
                                ("offer-expiry", self.expire_btc_offers),
                                ("prune", self.prune_book)):
                 try:
@@ -2106,6 +2113,163 @@ class Service:
             ids = self._pending_by_client.setdefault(key, [])
             if loan_id not in ids:
                 ids.append(loan_id)
+
+    def check_btc_take_funded(self, take, force=False):
+        """Check on the configured Bitcoin node whether a `signed` take's
+        pre-vault outpoint has appeared in the mempool or UTXO set."""
+        if self.btc_node is None or not take or take.get("status") != "signed":
+            return bool((take or {}).get("btc_funded"))
+        tid = take["take_id"]
+        now = time.time()
+        if not force and now - self._btc_funding_checked.get(tid, 0) < 2.0:
+            cur = self.book.btc_take(tid) or take
+            return bool(cur.get("btc_funded"))
+        self._btc_funding_checked[tid] = now
+        if len(self._btc_funding_checked) > 4096:
+            self._btc_funding_checked.clear()
+        from pignus import btc_collateral as BC
+        try:
+            loan = self.btc_take_loan(take)
+            out = self.btc_node.gettxout(take["prevault_txid"],
+                                         int(take["prevault_vout"]), True)
+        except Exception:                               # noqa: BLE001
+            return bool(take.get("btc_funded"))
+        funded = False
+        if out is not None:
+            ok, _ = BC.collateral_committed(self.btc_node, loan,
+                                            take["prevault_txid"],
+                                            int(take["prevault_vout"]),
+                                            min_conf=0)
+            funded = ok
+        elif take.get("vault_txid"):
+            try:
+                v_ok, _ = BC.collateral_committed(
+                    self.btc_node, loan, take["vault_txid"],
+                    int(take.get("vault_vout", 0)), min_conf=0, prevault=False)
+                funded = v_ok
+            except Exception:                           # noqa: BLE001
+                funded = bool(take.get("btc_funded"))
+        now_i = int(now)
+        if funded:
+            if not take.get("btc_funded"):
+                self.book.update_btc_take(tid, btc_funded=True,
+                                          btc_funded_at=now_i)
+            return True
+        if take.get("btc_funded"):
+            self.book.update_btc_take(tid, btc_funded=False)
+        signed_age = now_i - int(take.get("signed_at")
+                                 or take.get("created", now_i))
+        if signed_age > BTC_UNFUNDED_SIGNED_TTL:
+            try:
+                self.book.update_btc_take(tid, status="expired")
+            except TakeMoved:
+                pass
+        return False
+
+    def sync_btc_funding(self, offer_id=None, force=False):
+        if self.btc_node is None:
+            return
+        for t in self.book.list_btc_takes(offer_id=offer_id, status="signed"):
+            self.check_btc_take_funded(t, force=force)
+
+    def sync_btc_repayments(self, takes=None):
+        """Watch active Tier B takes on Sequentia so an on-chain repayment or
+        claim is recorded on the book even if a party omits its HTTP report."""
+        if self.node is None:
+            return
+        from pignus import btc_collateral as BC
+        rows = takes if takes is not None else self.book.list_btc_takes()
+        for take in rows:
+            if take.get("status") not in ("disbursed", "live", "repaid"):
+                continue
+            if not take.get("payment_hash"):
+                continue
+            try:
+                loan = self.btc_take_loan(take)
+                found = BC.repayment_on_chain(
+                    self.node, loan, repay_txid=take.get("repay_txid"),
+                    repay_vout=int(take.get("repay_vout", 0) or 0),
+                    scan_depth=self.back_scan_cap)
+            except Exception:                           # noqa: BLE001
+                continue
+            tid = take["take_id"]
+            if found is not None:
+                if found["state"] == "claimed":
+                    fields = {"status": "claimed",
+                              "claim_txid": found["claim_txid"]}
+                    if int(found.get("confirmations") or 0) >= 1 \
+                            and found.get("secret_t") \
+                            and not take.get("secret_t"):
+                        fields["secret_t"] = found["secret_t"]
+                    rtx = found.get("txid") or take.get("repaid_txid") \
+                        or take.get("repay_txid") or ""
+                    if rtx:
+                        fields["repaid_txid"] = rtx
+                        if not take.get("repay_txid"):
+                            fields["repay_txid"] = rtx
+                            fields["repay_vout"] = int(found.get("vout", 0))
+                    self.book.update_btc_take(
+                        tid, **self.book.forward_only(tid, fields))
+                else:
+                    fields = {"repay_txid": found["txid"],
+                              "repay_vout": int(found["vout"]),
+                              "repaid_txid": found["txid"]}
+                    if int(found.get("confirmations") or 0) >= 1:
+                        fields["status"] = "repaid"
+                    self.book.update_btc_take(
+                        tid, **self.book.forward_only(tid, fields))
+            elif (take.get("repay_txid") or take.get("repaid_txid")) \
+                    and take.get("status") in ("disbursed", "live"):
+                # A zero-confirmation hint that left the mempool without
+                # confirming or being claimed must not block future updates.
+                self.book.update_btc_take(tid, repay_txid="", repay_vout=0,
+                                          repaid_txid="")
+
+    def refresh_btc_takes(self):
+        self.sync_btc_funding()
+        self.sync_btc_repayments()
+
+    def pending_btc_takes(self, key):
+        """How many active unfunded cross-chain takes this client holds:
+        both unsigned handshake takes and signed takes whose pre-vault has not
+        yet appeared on Bitcoin."""
+        if key is None:
+            return 0
+        from pignus.book import _holds_lot, UNSIGNED
+        with self._lock:
+            ids = list(self._btc_takes_by_client.get(key) or [])
+        for tid in ids:
+            rec = self.book.btc_take(tid)
+            if rec and rec.get("status") == "signed" and not rec.get("btc_funded"):
+                self.check_btc_take_funded(rec, force=True)
+        now = int(time.time())
+        with self._lock:
+            cur_ids = self._btc_takes_by_client.get(key) or []
+            still = []
+            for tid in cur_ids:
+                rec = self.book.btc_takes.get(tid)
+                if not rec:
+                    continue
+                st = rec.get("status", "requested")
+                unfunded = (st in UNSIGNED
+                            or (st == "signed" and not rec.get("btc_funded")))
+                if unfunded and _holds_lot(rec, now, BTC_TAKE_TTL,
+                                           BTC_SIGNED_TAKE_TTL,
+                                           BTC_UNFUNDED_SIGNED_TTL):
+                    still.append(tid)
+            if still:
+                self._btc_takes_by_client[key] = still
+            else:
+                self._btc_takes_by_client.pop(key, None)
+            return len(still)
+
+    def note_btc_take(self, key, take_id):
+        if key is None:
+            return
+        with self._lock:
+            ids = self._btc_takes_by_client.setdefault(key, [])
+            if take_id not in ids:
+                ids.append(take_id)
 
     # ------------------------------------------------------- BTC collateral
 
@@ -3358,7 +3522,9 @@ class Handler(BaseHTTPRequestHandler):
             # One pass over the takes for every offer, not one per offer:
             # this listing is what every open tab polls.
             def build():
-                left = s.book.btc_lots_left_all(BTC_TAKE_TTL, BTC_SIGNED_TAKE_TTL)
+                s.sync_btc_funding()
+                left = s.book.btc_lots_left_all(
+                    BTC_TAKE_TTL, BTC_SIGNED_TAKE_TTL, BTC_UNFUNDED_SIGNED_TTL)
                 offers = [served_loan(dict(o, lots_left=left.get(o["btc_offer_id"], 0)))
                     for o in s.book.list_btc_offers(status=status)]
 
@@ -3368,10 +3534,18 @@ class Handler(BaseHTTPRequestHandler):
             rec = s.book.btc_offer(path[len("/v1/btc/offer/"):])
             if not rec:
                 return self._send(404, {"error": "no such BTC offer"})
+            s.sync_btc_funding(offer_id=rec["btc_offer_id"])
             rec["lots_left"] = s.book.btc_offer_lots_left(
-                rec["btc_offer_id"], BTC_TAKE_TTL, BTC_SIGNED_TAKE_TTL)
+                rec["btc_offer_id"], BTC_TAKE_TTL, BTC_SIGNED_TAKE_TTL,
+                BTC_UNFUNDED_SIGNED_TTL)
             return self._send(200, served_loan(rec))
         if path == "/v1/btc/takes":
+            ox = (q.get("oracle_x", [None])[0] or "").lower()
+            if ox and s.node is not None:
+                cand = [t for t in s.book.list_btc_takes()
+                        if str((t.get("loan") or {}).get("oracle_x", "")).lower()
+                        == ox]
+                s.sync_btc_repayments(cand)
             takes = s.book.list_btc_takes(
                 offer_id=q.get("offer_id", [None])[0],
                 status=q.get("status", [None])[0])
@@ -3381,13 +3555,6 @@ class Handler(BaseHTTPRequestHandler):
             who = (q.get("borrower_x", [None])[0] or "").lower()
             if who:
                 takes = [t for t in takes if t.get("borrower_x", "") == who]
-            # ...and by ORACLE, which is what an operator retiring a key needs.
-            # `/v1/loans?oracle_x=` answers for the issued-asset tier only, so a
-            # rotation checked against that alone reads "nothing depends on this
-            # key" while live cross-chain loans still name it -- and those are
-            # the ones that most need it, because on that tier the oracle's
-            # signature IS the liquidation and no script can stand in for it.
-            ox = (q.get("oracle_x", [None])[0] or "").lower()
             if ox:
                 takes = [t for t in takes
                          if str((t.get("loan") or {}).get("oracle_x", "")).lower()
@@ -3629,9 +3796,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"error": "no such BTC offer"})
                 if offer.get("status", "open") != "open":
                     return self._send(409, {"error": "that offer is closed"})
+                who = self._client_key()
+                waiting = s.pending_btc_takes(who)
+                if waiting >= MAX_BTC_UNFUNDED_PER_CLIENT:
+                    return self._send(429, {
+                        "error": f"you already have {waiting} cross-chain "
+                                 "takes waiting for their Bitcoin funding to "
+                                 "appear; broadcast those or wait for them to "
+                                 "expire before opening more"})
+                s.sync_btc_funding(offer_id=offer["btc_offer_id"], force=True)
                 if s.book.btc_offer_lots_left(offer["btc_offer_id"],
                                               BTC_TAKE_TTL,
-                                              BTC_SIGNED_TAKE_TTL) <= 0:
+                                              BTC_SIGNED_TAKE_TTL,
+                                              BTC_UNFUNDED_SIGNED_TTL) <= 0:
                     return self._send(409, {
                         "error": "every loan on that offer is already taken or "
                                  "spoken for; try again later or find another"})
@@ -3677,11 +3854,13 @@ class Handler(BaseHTTPRequestHandler):
                          "status": "requested",
                          "warnings": problems},
                         lots_of=offer["btc_offer_id"], take_ttl=BTC_TAKE_TTL,
-                        signed_ttl=BTC_SIGNED_TAKE_TTL)
+                        signed_ttl=BTC_SIGNED_TAKE_TTL,
+                        unfunded_signed_ttl=BTC_UNFUNDED_SIGNED_TTL)
                 except ValueError as e:
                     if "lot" in str(e):
                         return self._send(409, {"error": str(e)})
                     raise
+                s.note_btc_take(who, rec["take_id"])
                 return self._send(200, rec)
             if path == "/v1/btc/hash":
                 # The lender draws this loan's secret and publishes its hash.
@@ -3741,7 +3920,7 @@ class Handler(BaseHTTPRequestHandler):
                 # collateral into the vault, now that they can derive it.
                 from pignus import btc_relay as R
                 from pignus import btc_collateral as BC
-                take = s.book.btc_takes.get(body.get("take_id"))
+                take = s.book.btc_take(body.get("take_id"))
                 if not take:
                     return self._send(404, {"error": "no such take"})
                 if not take.get("payment_hash"):
@@ -3755,8 +3934,11 @@ class Handler(BaseHTTPRequestHandler):
                                                bytes.fromhex(presig)):
                     raise ValueError("that signature does not move this "
                                      "collateral into this loan's vault")
-                s.book.update_btc_take(take["take_id"], upgrade_presig=presig,
-                                       status="pending")
+                s.sync_btc_funding(offer_id=take.get("btc_offer_id"))
+                s.book.accept_btc_presig(
+                    take["take_id"], presig, take_ttl=BTC_TAKE_TTL,
+                    signed_ttl=BTC_SIGNED_TAKE_TTL,
+                    unfunded_signed_ttl=BTC_UNFUNDED_SIGNED_TTL)
                 return self._send(200, {"ok": True, "take_id": take["take_id"]})
             if path == "/v1/btc/adaptor":
                 # The lender returns the release: an ordinary signature over
@@ -3765,7 +3947,7 @@ class Handler(BaseHTTPRequestHandler):
                 from pignus import btc_relay as R
                 from pignus import btc_collateral as BC
                 from pignus import adaptor as A
-                take = s.book.btc_takes.get(body.get("take_id"))
+                take = s.book.btc_take(body.get("take_id"))
                 if not take:
                     return self._send(404, {"error": "no such take"})
                 if not take.get("upgrade_presig"):
@@ -3804,9 +3986,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("that release does not verify against the "
                                      "loan it claims to be for; refusing to "
                                      "store it")
-                s.book.update_btc_take(
-                    take["take_id"], release_sig=asig, adaptor_sig=asig,
-                    status="signed",
+                s.sync_btc_funding(offer_id=take.get("btc_offer_id"))
+                s.book.accept_btc_adaptor(
+                    take["take_id"], take_ttl=BTC_TAKE_TTL,
+                    signed_ttl=BTC_SIGNED_TAKE_TTL,
+                    unfunded_signed_ttl=BTC_UNFUNDED_SIGNED_TTL,
+                    release_sig=asig, adaptor_sig=asig,
                     # Kept, and served: it is what lets a borrower check that
                     # the payment hash their repayment commits to really came
                     # from the lender rather than from whoever runs this.
@@ -3887,44 +4072,62 @@ class Handler(BaseHTTPRequestHandler):
                     **s.book.forward_only(take["take_id"], wanted))
                 return self._send(200, {"ok": True, "take_id": take["take_id"]})
             if path in ("/v1/btc/claimed-principal", "/v1/btc/repaid"):
-                # The BORROWER's own reports. Both are hints -- everything they
-                # say is on chain anyway -- but an unauthenticated hint is a
-                # denial of service: flipping a take out of the status a
-                # responder scans would stop a principal being paid, or an
-                # unclaimed one being taken back, for good. So the borrower
-                # signs them with the key the take already names.
+                # The BORROWER's own reports. Both are signed by the key the
+                # take already names; when a Sequentia node is configured, a
+                # repayment report is checked directly against the chain so a
+                # verified repayment blocks oracle seizure co-signing while a
+                # fabricated txid is rejected at the door.
                 from pignus import btc_relay as R
-                take = s.book.btc_takes.get(body.get("take_id"))
+                from pignus import btc_collateral as BC
+                take = s.book.btc_take(body.get("take_id"))
                 if not take:
                     return self._send(404, {"error": "no such take"})
                 kind = path.rsplit("/", 1)[1]
                 txid = str(body.get("txid") or body.get("claim_txid")
                            or body.get("repay_txid", ""))[:64].lower()
                 vout = int(body.get("vout", 0))
+                if len(txid) != 64 or not _is_hex(txid) or vout < 0:
+                    raise ValueError("a report names a 64-hex txid and a vout")
                 tag = (R.CLAIMED_PRINCIPAL_TAG if kind == "claimed-principal"
                        else R.REPAID_TAG)
+                auth = str(body.get("auth", ""))
                 if not R.verify_report(take.get("borrower_x", ""), tag,
-                                       take["take_id"],
-                                       str(body.get("auth", "")),
+                                       take["take_id"], auth,
                                        txid=txid, vout=vout):
                     return self._send(403, {
                         "error": "that report is not signed by this loan's "
                                  "borrower, so it will not be believed"})
-                # A hint, and nothing more. It records where the borrower says
-                # their payment landed and changes NO status. A status a
-                # borrower can set is a status they can use: one that moved a
-                # take out of the step a lender was acting on would leave the
-                # principal paid and the collateral never taken into the vault.
-                # It would also pin the offer's lot for ever, since a status
-                # nothing else writes is one nothing else clears. The lender's
-                # responder reads the chain and its own records instead, so
-                # this field only ever saves it a scan.
                 if kind == "claimed-principal":
                     s.book.update_btc_take(take["take_id"],
-                                           principal_claim_txid=txid)
+                                           principal_claim_txid=txid,
+                                           claimed_principal_auth=auth)
                 else:
-                    s.book.update_btc_take(take["take_id"], repay_txid=txid,
-                                           repay_vout=vout)
+                    if not take.get("payment_hash"):
+                        return self._send(409, {
+                            "error": "this take has no payment hash yet, so no "
+                                     "repayment address exists for it"})
+                    fields = {"repay_txid": txid, "repay_vout": vout,
+                              "repaid_txid": txid, "repaid_auth": auth}
+                    if s.node is not None:
+                        got = BC.verify_repayment_outpoint(
+                            s.node, s.btc_take_loan(take), txid, vout,
+                            scan_depth=s.back_scan_cap)
+                        if got is None:
+                            raise NotOnChain(
+                                "that outpoint does not hold this loan's "
+                                "repayment on Sequentia")
+                        if got["state"] == "claimed":
+                            fields["status"] = "claimed"
+                            fields["claim_txid"] = got["claim_txid"]
+                        elif int(got.get("confirmations") or 0) >= 1 \
+                                and take.get("status") in ("disbursed", "live",
+                                                           "repaid"):
+                            fields["status"] = "repaid"
+                    elif take.get("status") in ("disbursed", "live", "repaid"):
+                        fields["status"] = "repaid"
+                    s.book.update_btc_take(
+                        take["take_id"],
+                        **s.book.forward_only(take["take_id"], fields))
                 return self._send(200, {"ok": True})
             if path == "/v1/loans":
                 open_loans = s.book.open_loans(CLOSED_NAMES)

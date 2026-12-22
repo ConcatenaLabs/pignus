@@ -78,6 +78,8 @@ class StubNode(BaseHTTPRequestHandler):
         result, error = None, None
         if method == "getblockcount":
             result = 1000
+        elif method == "getblockchaininfo":
+            result = {"chain": "elementsregtest", "mediantime": int(time.time())}
         elif method == "getaddressinfo":
             result = {"scriptPubKey": "0014" + "11" * 20,
                       "unconfidential": params[0]}
@@ -256,6 +258,11 @@ def main():
                       expect_exit=2)
         check("--fee-amount without --fee-asset exits 2",
               rc == 2 and "--fee-amount needs --fee-asset" in err, err[-200:])
+        rc, err = run("--dry-run", "--fee-asset", "gold", "--fee-amount", "0",
+                      loans_file=f, expect_exit=2)
+        check("--fee-amount 0 exits 2",
+              rc == 2 and "--fee-amount must be at least 1 atom" in err,
+              err[-200:])
 
         p = subprocess.run(
             [sys.executable, os.path.join(REPO, "bin", "pignus-liquidator"),
@@ -280,8 +287,258 @@ def main():
         import shutil
         shutil.rmtree(work, ignore_errors=True)
 
+    v2_economics_cases()
+
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
+
+
+def v2_economics_cases():
+    """Version 2 liquidation economics: profitability floor, bait vaults,
+    fee restatement across assets, and threshold vaults."""
+    from urllib.parse import parse_qs, urlparse
+    from pignus import liquidator_v2 as L2
+    from pignus import vault2 as V2
+    from pignus.sequentia_oracle import attestation as AF
+
+    print("\nversion 2 liquidation profitability and underwater refusal")
+    s1 = bytes.fromhex("21" * 32)
+    s2 = bytes.fromhex("22" * 32)
+    s3 = bytes.fromhex("23" * 32)
+    k1, k2, k3 = AF.xonly_pubkey(s1).hex(), AF.xonly_pubkey(s2).hex(), AF.xonly_pubkey(s3).hex()
+    b_asset1, b_asset2, b_asset3 = "c1" * 32, "c2" * 32, "c3" * 32
+    nonce1, nonce2, nonce3 = b"\x01" * 32, b"\x02" * 32, b"\x03" * 32
+    spk1, _ = V2.recreate_witness(k1, nonce1.hex())
+    spk2, _ = V2.recreate_witness(k2, nonce2.hex())
+    spk3, _ = V2.recreate_witness(k3, nonce3.hex())
+    prog1, prog2, prog3 = bytes(spk1).hex()[4:], bytes(spk2).hex()[4:], bytes(spk3).hex()[4:]
+
+    def v2_terms(**kw):
+        base = dict(collateral_asset="aa" * 32, debt_asset="bb" * 32,
+                    oracle_x=k1, beacon_asset=b_asset1, precision=8,
+                    liq_bp=12500, target_bp=15000, bonus_bp=10500,
+                    maturity=1_900_000_000, recover_after=1_902_592_000,
+                    lender_spk="0014" + "11" * 20, borrower_spk="5120" + "22" * 32,
+                    market="GOLD/USDX")
+        base.update(kw)
+        return V2.V2Terms(**base)
+
+    t = v2_terms()
+
+    class EconNode:
+        def __init__(self, rates=None, mtp=1_800_000_000):
+            self.rates = {"gold": COIN, "usdx": COIN} if rates is None else rates
+            self.mtp = mtp
+            self.coins = {}
+
+        def getblockchaininfo(self):
+            return {"chain": "elementsregtest", "mediantime": self.mtp}
+
+        def dumpassetlabels(self):
+            return {"gold": "aa" * 32, "usdx": "bb" * 32}
+
+        def getfeeexchangerates(self):
+            return dict(self.rates)
+
+        def getnetworkinfo(self):
+            return {"relayfee": 0.000001}
+
+        def gettxout(self, txid, vout, include_mempool=True):
+            return self.coins.get((txid, int(vout)))
+
+    enode = EconNode()
+
+    # 1. A 1-atom collateral bait vault with a huge debt closes under water:
+    # `liquidation_plan` asks for the whole debt in exchange for 1 atom, and
+    # `liquidation_economics` refuses fail-closed even at `--min-profit 0`.
+    bait_plan = V2.liquidation_plan(t, 1, 10_000 * COIN, 55_000_000)
+    ok, _fa, _atoms, _fcost, _prof, why = L2.liquidation_economics(
+        enode, t, bait_plan, 55_000_000, min_profit=0)
+    check("a 1-atom collateral bait vault is refused fail-closed",
+          not ok and "unprofitable" in why, why)
+
+    # 2. A deeply underwater vault (worth 50 against 100 debt) is refused.
+    uw_plan = V2.liquidation_plan(t, 100 * COIN, 100 * COIN, 50_000_000)
+    ok, _fa, _atoms, _fcost, _prof, why = L2.liquidation_economics(
+        enode, t, uw_plan, 50_000_000, min_profit=0)
+    check("an underwater vault worth less than the debt repaid is refused",
+          not ok and "unprofitable" in why, why)
+
+    # 3. A tiny vault whose 5% bonus is smaller than the network fee is refused.
+    tiny_plan = V2.liquidation_plan(t, 3_500, 1_600, 55_000_000)
+    ok, _fa, _atoms, _fcost, _prof, why = L2.liquidation_economics(
+        enode, t, tiny_plan, 55_000_000, min_profit=0)
+    check("a partial liquidation whose bonus does not cover the fee is refused",
+          tiny_plan is not None and not ok and "unprofitable" in why, why)
+
+    # 4. A profitable partial liquidation passes up to `profit`, and fails 1 atom past it.
+    good_plan = V2.liquidation_plan(t, 350 * COIN, 160 * COIN, 55_000_000)
+    ok, _fa, _atoms, fcost, prof, _why = L2.liquidation_economics(
+        enode, t, good_plan, 55_000_000, min_profit=0)
+    check("a healthy bonus above the fee passes with positive profit",
+          ok and prof > 0 and fcost > 0, f"profit={prof}, fee={fcost}")
+    ok_exact = L2.liquidation_economics(
+        enode, t, good_plan, 55_000_000, min_profit=prof)[0]
+    ok_over, *_rest, why_over = L2.liquidation_economics(
+        enode, t, good_plan, 55_000_000, min_profit=prof + 1)
+    check("--min-profit accepts at exact profit and refuses one atom higher",
+          ok_exact and not ok_over and "--min-profit" in why_over, why_over)
+
+    # 5. Cross-asset fee restatement and fail-closed missing fee rates.
+    enode_fx = EconNode(rates={"gold": COIN, "usdx": 2 * COIN})
+    ok_fx, _fa, fa_atoms, fcost_fx, _prof_fx, _ = L2.liquidation_economics(
+        enode_fx, t, good_plan, 55_000_000, min_profit=0,
+        fee_asset="aa" * 32, fee_amount=10_000)
+    check("a fee in another asset is restated into debt-asset atoms",
+          ok_fx and fa_atoms == 10_000 and fcost_fx == 5_000,
+          f"fa_atoms={fa_atoms}, fcost_fx={fcost_fx}")
+    ok_expensive = L2.liquidation_economics(
+        enode_fx, t, good_plan, 55_000_000, min_profit=0,
+        fee_asset="aa" * 32, fee_amount=100 * COIN)[0]
+    check("a large cross-asset fee makes the seizure unprofitable and refuses it",
+          not ok_expensive)
+    ok_unpriced, *_r, why_unpriced = L2.liquidation_economics(
+        EconNode(rates={"gold": COIN}), t, good_plan, 55_000_000,
+        min_profit=0, fee_asset="aa" * 32)
+    check("an unpriceable debt-asset fee rate fails closed rather than assuming zero",
+          not ok_unpriced and "no fee rate" in why_unpriced, why_unpriced)
+
+    # 6. End-to-end `bin/pignus-liquidator --book ... --dry-run` on v2 single and
+    # threshold vaults, proving CLI flags reach `L2.round_v2` and `_threshold_one`.
+    now_i = int(time.time())
+    att_time = now_i - 60
+    last_time = att_time - 300
+    COINS.clear()
+    COINS[("b1" * 32, 0)] = {"scriptPubKey": {"hex": "5120" + prog1},
+                             "value": 1 / 1e8, "asset": b_asset1, "confirmations": 6}
+    COINS[("b2" * 32, 0)] = {"scriptPubKey": {"hex": "5120" + prog2},
+                             "value": 1 / 1e8, "asset": b_asset2, "confirmations": 6}
+    COINS[("b3" * 32, 0)] = {"scriptPubKey": {"hex": "5120" + prog3},
+                             "value": 1 / 1e8, "asset": b_asset3, "confirmations": 6}
+
+    def make_log_entry(sec, key_hex, nonce):
+        msg = b"\x01" + bytes.fromhex(key_hex) + (0).to_bytes(8, "little") + nonce
+        sig = AF.schnorr_sign(sec, AF.tagged_hash("Sequentia/oracle/beacon", msg))
+        return {"epoch": 0, "nonce": nonce.hex(), "program": (
+            bytes(V2.recreate_witness(key_hex, nonce.hex())[0]).hex()[4:]),
+            "signature": sig.hex()}
+
+    beacons_by_key = {
+        k1: {"key": k1, "asset": b_asset1, "epochs": [make_log_entry(s1, k1, nonce1)],
+             "coins": [{"txid": "b1" * 32, "vout": 0, "program": prog1, "amount": 1}]},
+        k2: {"key": k2, "asset": b_asset2, "epochs": [make_log_entry(s2, k2, nonce2)],
+             "coins": [{"txid": "b2" * 32, "vout": 0, "program": prog2, "amount": 1}]},
+        k3: {"key": k3, "asset": b_asset3, "epochs": [make_log_entry(s3, k3, nonce3)],
+             "coins": [{"txid": "b3" * 32, "vout": 0, "program": prog3, "amount": 1}]},
+    }
+    records_by_key = {
+        k1: [AF.AttestationV2(bytes.fromhex(k1), AF.asset_from_display("aa" * 32),
+                              AF.asset_from_display("bb" * 32), 55_000_000, 8,
+                              att_time, bytes.fromhex(prog1)).sign(s1).to_dict()],
+        k2: [AF.AttestationV2(bytes.fromhex(k2), AF.asset_from_display("aa" * 32),
+                              AF.asset_from_display("bb" * 32), 55_000_000, 8,
+                              att_time, bytes.fromhex(prog2)).sign(s2).to_dict()],
+        k3: [AF.AttestationV2(bytes.fromhex(k3), AF.asset_from_display("aa" * 32),
+                              AF.asset_from_display("bb" * 32), 55_000_000, 8,
+                              att_time, bytes.fromhex(prog3)).sign(s3).to_dict()],
+    }
+    live_v2_loans = []
+
+    class StubV2Book(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if u.path == "/v1/loans":
+                payload = {"loans": []}
+            elif u.path == "/v2/loans":
+                payload = {"loans": list(live_v2_loans)}
+            elif u.path.startswith("/v2/records/"):
+                ox = (q.get("oracle", [""])[0] or "").lower()
+                payload = {"records": records_by_key.get(ox, [])}
+            elif u.path == "/v2/beacon":
+                ox = (q.get("oracle", [""])[0] or "").lower()
+                payload = beacons_by_key[ox]
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    nport, bport = free_port(), free_port()
+    nsrv = ThreadingHTTPServer(("127.0.0.1", nport), StubNode)
+    bsrv = ThreadingHTTPServer(("127.0.0.1", bport), StubV2Book)
+    threading.Thread(target=nsrv.serve_forever, daemon=True).start()
+    threading.Thread(target=bsrv.serve_forever, daemon=True).start()
+    node_url = f"http://127.0.0.1:{nport}"
+    book_url = f"http://127.0.0.1:{bport}"
+
+    def add_v2_loan(lid, tm, coll, debt):
+        txid = "%064x" % (0x7700 + len(live_v2_loans))
+        spk = V2.vault_spk(tm, debt, last_time)
+        COINS[(txid, 0)] = {"scriptPubKey": {"hex": spk}, "value": coll / 1e8,
+                            "asset": tm.collateral_asset, "confirmations": 6}
+        live_v2_loans.append({
+            "loan_id": lid, "terms": tm.to_json(), "state": "LIVE",
+            "line": [{"txid": txid, "vout": 0, "amount": coll,
+                      "asset": tm.collateral_asset, "spk": spk,
+                      "debt": debt, "last_time": last_time}]})
+
+    def run_v2(*extra):
+        cmd = [sys.executable, os.path.join(REPO, "bin", "pignus-liquidator"),
+               "--book", book_url, "--rpc", node_url,
+               "--taker-spk", "0014" + "22" * 20, "--once", "--dry-run", *extra]
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        return p.returncode, p.stderr
+
+    try:
+        # Bait vault (1 atom collateral, 5000 USDX debt) alongside a profitable
+        # single-oracle vault and a profitable 2-of-3 threshold vault.
+        t_thresh = v2_terms(oracle_x="", beacon_asset="",
+                            oracles=[k1, k2, k3],
+                            beacon_assets=[b_asset1, b_asset2, b_asset3],
+                            threshold=2)
+        add_v2_loan("bait00000001", t, 1, 5_000 * COIN)
+        add_v2_loan("good00000002", t, 350 * COIN, 160 * COIN)
+        add_v2_loan("thre00000003", t_thresh, 350 * COIN, 160 * COIN)
+
+        rc, err = run_v2()
+        check("v2 CLI dry-run exits 0 without touching wallet_payout",
+              rc == 0, err[-300:])
+        check("v2 CLI refuses the 1-atom bait vault as unprofitable",
+              "bait00000001: unprofitable:" in err, err[-400:])
+        check("v2 CLI plans the profitable single-oracle vault",
+              "good00000002: would repay" in err, err[-400:])
+        check("v2 CLI plans the profitable 2-of-3 threshold vault",
+              "thre00000003: would repay" in err, err[-400:])
+
+        rc, err = run_v2("--min-profit", str(10 ** 14))
+        check("v2 CLI passes --min-profit to both single and threshold vaults",
+              rc == 0 and "would repay" not in err
+              and "good00000002: unprofitable:" in err
+              and "thre00000003: unprofitable:" in err, err[-400:])
+
+        rc, err = run_v2("--fee-asset", "gold", "--fee-amount", str(100 * COIN))
+        check("v2 CLI passes --fee-asset and --fee-amount to v2 profitability check",
+              rc == 0 and "would repay" not in err
+              and "good00000002: unprofitable:" in err
+              and "thre00000003: unprofitable:" in err, err[-400:])
+
+        rc, err = run_v2("--max-attestation-age", "5")
+        check("v2 CLI enforces --max-attestation-age on threshold vaults too",
+              rc == 0 and "would repay" not in err
+              and "thre00000003: 2-of-3: the newest shared record" in err,
+              err[-400:])
+    finally:
+        nsrv.shutdown()
+        bsrv.shutdown()
 
 
 if __name__ == "__main__":

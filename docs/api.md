@@ -994,7 +994,10 @@ that signed that record.
 `{"terms": {…}, "txid": "…", "vout": 0, "debt": …, "last_time": …,
 "offer_id": "…"}`: register a loan's borrower payout script, at a coin that
 is the vault those terms and that state derive. A loan the book already
-follows is updated, not duplicated. 400 when the coin is not that vault.
+follows is updated, not duplicated. 400 when the terms fail the builder's
+checks, an oracle they name is not one this book quotes, the coin is not that
+vault, or an untracked vault's collateral is already under water at the
+current price.
 
 ### `GET /v2/beacon`
 
@@ -1061,9 +1064,10 @@ not drawn this loan's secret yet, so there is no vault), `reserved` (the hash is
 published and the vault is derivable), `pending` (the borrower's advance
 signature is stored, and the lender's release is what is waited on), `signed`
 (the release is stored), `disbursed` (the principal is paid into the hashlock),
-`live` (the collateral is in the vault), `claimed` (the lender has taken the
+`live` (the collateral is in the vault), `repaid` (a confirmed Sequentia
+repayment is verified on chain), `claimed` (the lender has taken the
 repayment, publishing `t`), `refunded` (the lender took an unclaimed principal
-back).
+back), `expired` (an unfinished or unfunded take's lease ran out).
 
 Every one of those is set by the LENDER's own signed report, or by the
 handshake. A borrower's reports set no status at all: they record where a
@@ -1084,11 +1088,14 @@ true. The page derives everything it shows from them.
 Each take holds one of its offer's lots, and `lots_left` on the offer (under
 `GET /v1/btc/offers`) counts the lots no take is holding. A take that is
 still `requested`, `reserved` or `pending` five minutes after it was made
-releases its lot, and a `signed` one whose collateral never appeared releases
-its lot after six hours: a borrower who asks and walks away must not hold a
-lender's offer shut. `disbursed`, `live` and `claimed` hold their lot for
-good, because money is in flight by then; `refunded` releases it, since the
-principal went home.
+releases its lot; a `signed` one whose pre-vault funding has not appeared on
+Bitcoin releases its lot after fifteen minutes, and one whose pre-vault has
+appeared on Bitcoin holds its lot for up to six hours while waiting for
+confirmations and disbursement: a borrower who asks and walks away must not
+hold a lender's offer shut. Each client is also capped at four concurrent
+unfunded takes across unsigned and unbroadcast signed takes (429 over that).
+`disbursed`, `live`, `repaid` and `claimed` hold their lot for good, because
+money is in flight by then; `refunded`, `aborted` and `expired` release it.
 
 Every route that writes a take answers 409 when the step would move the take
 backwards, or out of a status nothing further can happen to.
@@ -1294,9 +1301,12 @@ vault -- which they can only derive now that the hash exists.
 ```
 
 The relay verifies the signature against the loan it rebuilt, so a lender is
-never asked to fund a loan that could not start. `200` moves the take to
-`status: "pending"`. `409` the take has no hash yet. `400` the signature does
-not move that collateral into that vault. `404` no such take.
+never asked to fund a loan that could not start, and checks under the book's
+lock that the `reserved` lease has not expired, the offer is still open, and a
+lot remains available for this take. `200` moves the take to
+`status: "pending"`. `409` the take has no hash yet, its reservation expired,
+or no lot remains on the offer. `400` the signature does not move that
+collateral into that vault. `404` no such take.
 
 ### `GET /v1/btc/takes`
 
@@ -1383,13 +1393,14 @@ can send it again.
 ### `POST /v1/btc/claimed-principal`, `/v1/btc/repaid`
 
 The borrower's own reports: where they took the principal, and where they paid
-the debt. Both are hints -- everything they say is on chain -- and both are
-stored on the take (`/v1/btc/claimed-principal` as `principal_claim_txid`,
-`/v1/btc/repaid` as `repay_txid` and `repay_vout`) and change NO status, for
-the reason under *Take statuses*. They are signed by the key the take names
-all the same: an unsigned hint
-is a way to write into somebody else's loan, and a lender's responder saves a
-whole-UTXO-set scan by believing one that checks out.
+the debt. Both are signed by the key the take names (`/v1/btc/claimed-principal`
+records `principal_claim_txid`; `/v1/btc/repaid` records `repay_txid`,
+`repay_vout` and `repaid_txid`). When a Sequentia node is configured on the
+book, `/v1/btc/repaid` verifies that the named outpoint actually holds this
+loan's repayment on Sequentia (or has already been claimed with this loan's
+payment preimage), advancing a confirmed live loan to `status: "repaid"` (or
+`"claimed"`) and refusing an outpoint that does not carry the repayment with
+`400`.
 
 ```json
 {"take_id": "…", "txid": "…", "vout": 0, "auth": "<64-byte hex>"}

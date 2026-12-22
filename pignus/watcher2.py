@@ -82,19 +82,20 @@ def borrower_from_take(offer, tx, k):
 class Chain:
     """What the node says about a transaction or an outpoint, for one poll."""
 
-    def __init__(self, node):
+    def __init__(self, node, scan_depth=200):
         self.node = node
         self.tip = node.getblockcount()
+        self.scan_depth = int(scan_depth)
         self._blocks = {}
         self._mempool = None
 
     def where(self, step):
         """Where the transaction behind a step is now: ("block", height,
-        hash), ("mempool",) or ("gone",). Asked without a transaction index,
-        which the testnet's nodes do not run: the mempool answers for itself,
-        the block the step was last seen in answers for whether it is still in
-        the chain, and when it is not, the blocks from a little below it are
-        searched for the transaction mined again."""
+        hash), ("mempool",) or ("gone",). Asked without requiring a
+        transaction index: the mempool answers for itself, the block the step
+        was last seen in answers for whether it is still in the chain, an
+        unspent output answers via `gettxout` at any depth, `getrawtransaction`
+        answers when an index is present, and recent blocks are searched last."""
         txid = step["txid"]
         w = step.get("where") or {}
         try:
@@ -110,8 +111,28 @@ class Chain:
                     return ("block", int(h["height"]), bh)
             except Exception:                   # noqa: BLE001
                 pass
-        start = max(0, int(w.get("height") or self.tip) - 10)
-        for height in range(start, self.tip + 1):
+        if "vout" in step and not step.get("closed"):
+            try:
+                got = self.place_of_coin(txid, step["vout"])
+                if got is not None:
+                    return got
+            except Exception:                   # noqa: BLE001
+                pass
+        try:
+            raw = self.node.getrawtransaction(txid, True)
+            rbh = raw.get("blockhash")
+            if rbh:
+                h = self.node.getblockheader(rbh)
+                if int(h.get("confirmations", -1)) >= 1:
+                    return ("block", int(h["height"]), rbh)
+            elif int(raw.get("confirmations") or 0) == 0 and raw.get("txid") == txid:
+                return ("mempool",)
+        except Exception:                       # noqa: BLE001
+            pass
+        known_h = w.get("height")
+        start = (max(0, int(known_h) - max(20, self.scan_depth))
+                 if known_h is not None else max(0, self.tip - self.scan_depth))
+        for height in range(self.tip, start - 1, -1):
             b = self.block(height)
             if any(tx.get("txid") == txid for tx in b["tx"]):
                 return ("block", height, b["hash"])
@@ -188,6 +209,9 @@ class V2Watcher:
         terms = V2.V2Terms.from_json(rec["terms"])
         line = rec["line"]
         changed = False
+        if "opening" not in rec and line:
+            rec["opening"] = dict(line[0])
+            changed = True
         # Undo: the newest step first. A step is the transaction that made a
         # coin (or closed the vault); if it has left the chain and the mempool,
         # everything it did is undone with it.
@@ -195,8 +219,11 @@ class V2Watcher:
             last = line[-1]
             w = chain.where(last)
             if w[0] != "gone":
-                if _place(w) != last.get("where"):
-                    last["where"] = _place(w)
+                place = _place(w)
+                if place != last.get("where"):
+                    last["where"] = place
+                    if len(line) == 1 and isinstance(rec.get("opening"), dict):
+                        rec["opening"]["where"] = dict(place)
                     changed = True
                 break
             line.pop()
@@ -210,7 +237,9 @@ class V2Watcher:
             opening = rec.get("opening")
             w = chain.where(opening) if opening else ("gone",)
             if w[0] != "gone":
-                line.append(dict(opening, where=_place(w)))
+                place = _place(w)
+                opening["where"] = dict(place)
+                line.append(dict(opening, where=place))
                 changed = True
             else:
                 return changed
@@ -259,16 +288,32 @@ class V2Watcher:
         offer = V2.V2Offer.from_json(rec["offer"])
         opened = []
         line = rec["line"]
+        if "opening" not in rec and line:
+            rec["opening"] = dict(line[0])
         while line:
             w = chain.where(line[-1])
             if w[0] != "gone":
-                line[-1]["where"] = _place(w)
+                place = _place(w)
+                line[-1]["where"] = place
+                if len(line) == 1 and isinstance(rec.get("opening"), dict):
+                    rec["opening"]["where"] = dict(place)
                 break
             gone = line.pop()
+            if gone.get("event") == "take":
+                rec["taken"] = max(0, int(rec.get("taken", 0)) - 1)
             self.events.append(("undone", rec["offer_id"], gone["txid"]))
         if not line:
-            rec["status"] = "ghost"
-            return opened
+            opening = rec.get("opening")
+            w = chain.where(opening) if opening else ("gone",)
+            if w[0] != "gone":
+                place = _place(w)
+                opening["where"] = dict(place)
+                line.append(dict(opening, where=place))
+            else:
+                rec["status"] = "ghost"
+                if isinstance(rec.get("coin"), dict):
+                    rec["coin"]["confirmed"] = False
+                return opened
         for _ in range(64):
             cur = line[-1]
             if cur.get("closed"):

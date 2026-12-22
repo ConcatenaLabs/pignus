@@ -136,7 +136,8 @@ class V2Service:
         out["bonds"] = self.bonds_for(t)
         out["spk_recomputed"] = offer.script_pubkey()
         out["lots_left"] = (rec.get("coin") or {}).get("amount", 0) // offer.lot if rec.get("status") == "open" else 0
-        out["warnings"] = offer.sanity_check()
+        att = self.attestation_for(t)
+        out["warnings"] = offer.sanity_check(price=att["price"] if att else None)
         return out
 
     def loan_view(self, rec):
@@ -241,7 +242,8 @@ class V2Service:
         s = self.svc
         if path == "/v2/offers":
             offer = V2.V2Offer.from_json(body["offer"])
-            bad = offer.sanity_check()
+            att = self.attestation_for(offer.terms)
+            bad = offer.sanity_check(price=att["price"] if att else None)
             if bad:
                 return 400, {"error": "the offer's terms are refused: " + "; ".join(bad)}
             strangers = [k for k in offer.terms.oracle_keys() if k not in s.oracle_keys]
@@ -266,12 +268,30 @@ class V2Service:
             terms = V2.V2Terms.from_json(body["terms"])
             if not terms.borrower_spk:
                 return 400, {"error": "a registration names the borrower's payout script"}
-            coin = V2.coin_at(s.node, body["txid"], int(body["vout"]))
+            bad = terms.sanity_check()
+            if bad:
+                return 400, {"error": "the loan's terms are refused: " + "; ".join(bad)}
+            if s.oracle_keys or s.oracle_urls:
+                strangers = [k for k in terms.oracle_keys() if k not in s.oracle_keys]
+                if strangers:
+                    return 400, {"error": "the loan names an oracle this book does not quote: " + ", ".join(
+                        k[:16] + "…" for k in strangers)}
             debt, last = int(body["debt"]), int(body["last_time"])
+            if not 0 < debt < 1 << 64:
+                return 400, {"error": "a loan's debt must be a positive 64-bit integer"}
+            if not 0 <= last < 1 << 32:
+                return 400, {"error": "last_time must be a 32-bit timestamp"}
+            coin = V2.coin_at(s.node, body["txid"], int(body["vout"]))
             if coin is None:
                 return 400, {"error": "no unspent coin at that outpoint"}
+            if coin.amount <= 0:
+                return 400, {"error": "that coin holds no collateral"}
             if coin.spk != V2.vault_spk(terms, debt, last) or coin.asset != terms.collateral_asset:
                 return 400, {"error": "that coin is not the vault these terms and this state derive"}
+            if s.book.v2_loan_for_coin(terms, coin.txid, coin.vout) is None:
+                att = self.attestation_for(terms)
+                if att and V2.seized_value_atoms(terms, coin.amount, att["price"]) < debt:
+                    return 400, {"error": "that vault's collateral does not cover its debt at the current price"}
             w = Chain(s.node).place_of_coin(coin.txid, coin.vout)
             o = {"terms": terms.with_borrower("", terms.borrower_hash), "borrower_hash": terms.borrower_hash,
                  "txid": coin.txid, "vout": coin.vout, "amount": coin.amount, "asset": coin.asset,

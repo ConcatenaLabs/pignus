@@ -1382,6 +1382,132 @@ def preimage_from_claim(node, claim_txid, vout=0, expect_hash=None):
     raise ValueError("no 32-byte preimage in that transaction's witnesses")
 
 
+def verify_repayment_outpoint(node, loan, txid, vout,
+                              scan_depth=SPEND_SCAN_DEPTH):
+    """Verify whether `txid:vout` on Sequentia `node` is an active repayment
+    for `loan`, or one the lender has already claimed.
+
+    Returns `{"state": "repaid", "txid", "vout", "confirmations"}` when an
+    explicit output of `loan.debt` in `loan.debt_asset` currently sits unspent
+    at `loan.repayment_spk()`, `{"state": "claimed", "txid", "vout",
+    "claim_txid", "secret_t", "confirmations"}` when that outpoint was already
+    spent through its CLAIM leaf revealing the 32-byte preimage of
+    `loan.payment_hash`, or `None` when neither holds.
+    """
+    if not loan.payment_hash or not txid:
+        return None
+    spk = loan.repayment_spk().hex()
+    want = int(loan.debt)
+    tip = int(node.getblockcount())
+    out = node.gettxout(str(txid), int(vout), True)
+    if out is not None:
+        if "value" not in out:
+            return None
+        if out.get("scriptPubKey", {}).get("hex") != spk:
+            return None
+        if out.get("asset") not in (None, loan.debt_asset):
+            return None
+        if _atoms(out["value"]) != want:
+            return None
+        conf = int(out.get("confirmations", 0) or 0)
+        if conf == 0 and int(loan.repay_deadline or 0) and tip >= int(loan.repay_deadline):
+            return None
+        return {"state": "repaid", "txid": str(txid).lower(),
+                "vout": int(vout), "confirmations": conf}
+    found = spend_witness(node, str(txid), int(vout), scan_depth=scan_depth)
+    if found:
+        spend_txid, witness, conf = found
+        secret = _preimage_from_witness(witness, expect_hash=loan.payment_hash)
+        if secret is not None:
+            return {"state": "claimed", "txid": str(txid).lower(),
+                    "vout": int(vout), "claim_txid": spend_txid,
+                    "secret_t": secret.hex(), "confirmations": int(conf)}
+    return None
+
+
+def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
+                       since_height=None, scan_depth=SPEND_SCAN_DEPTH):
+    """Inspect Sequentia `node` directly for any active or claimed repayment of
+    `loan`, without relying on a transaction index or any party's report.
+
+    Checks `repay_txid:repay_vout` when given, scans confirmed UTXOs at
+    `loan.repayment_spk()` via `scantxoutset`, checks the mempool for either an
+    unspent repayment output or a claim witness revealing the 32-byte preimage
+    of `loan.payment_hash`, and walks recent blocks for a confirmed claim
+    revealing that preimage. Lets RPC failures propagate so callers fail closed.
+    """
+    phash = str(loan.payment_hash or "").lower()
+    if not phash:
+        return None
+    can_derive = bool(loan.borrower_prog and loan.lender_prog)
+    if repay_txid and can_derive:
+        got = verify_repayment_outpoint(node, loan, repay_txid, repay_vout,
+                                        scan_depth=scan_depth)
+        if got is not None:
+            return got
+    tip = int(node.getblockcount())
+    want = int(loan.debt)
+    spk = loan.repayment_spk().hex() if can_derive else None
+    if spk:
+        desc = node.getdescriptorinfo(f"raw({spk})")["descriptor"]
+        res = node.scantxoutset("start", [desc]) or {}
+        sc_tip = int(res.get("height", 0) or tip)
+        for u in res.get("unspents", []):
+            if u.get("asset") not in (None, loan.debt_asset):
+                continue
+            if _atoms(u.get("amount", 0)) != want:
+                continue
+            uh = int(u.get("height", 0) or 0)
+            conf = max(1, sc_tip - uh + 1) if sc_tip and uh else 1
+            return {"state": "repaid", "txid": str(u["txid"]).lower(),
+                    "vout": int(u["vout"]), "confirmations": conf}
+    mem_txs = []
+    for mtxid in node.getrawmempool() or []:
+        try:
+            mem_txs.append(node.getrawtransaction(mtxid, True))
+        except Exception:                               # noqa: BLE001
+            continue
+    mem_spent = {(vin.get("txid"), int(vin.get("vout", -1)))
+                 for tx in mem_txs for vin in tx.get("vin", [])}
+    for tx in mem_txs:
+        for vin in tx.get("vin", []):
+            secret = _preimage_from_witness(vin.get("txinwitness") or [],
+                                            expect_hash=phash)
+            if secret is not None:
+                return {"state": "claimed", "txid": str(vin.get("txid") or "").lower(),
+                        "vout": int(vin.get("vout", 0) or 0),
+                        "claim_txid": tx["txid"], "secret_t": secret.hex(),
+                        "confirmations": 0}
+    if spk and (not int(loan.repay_deadline or 0) or tip < int(loan.repay_deadline)):
+        for tx in mem_txs:
+            for o in tx.get("vout", []):
+                n_idx = int(o.get("n", 0))
+                if (tx.get("txid"), n_idx) in mem_spent or "value" not in o:
+                    continue
+                if o.get("scriptPubKey", {}).get("hex") != spk:
+                    continue
+                if o.get("asset") not in (None, loan.debt_asset):
+                    continue
+                if _atoms(o["value"]) == want:
+                    return {"state": "repaid", "txid": str(tx["txid"]).lower(),
+                            "vout": n_idx, "confirmations": 0}
+    floor = (max(0, tip - int(scan_depth)) if since_height is None
+             else max(0, int(since_height)))
+    for h in range(tip, floor - 1, -1):
+        block = node.getblock(node.getblockhash(h), 2)
+        for tx in block.get("tx", []):
+            for vin in tx.get("vin", []):
+                secret = _preimage_from_witness(vin.get("txinwitness") or [],
+                                                expect_hash=phash)
+                if secret is not None:
+                    return {"state": "claimed",
+                            "txid": str(vin.get("txid") or "").lower(),
+                            "vout": int(vin.get("vout", 0) or 0),
+                            "claim_txid": tx["txid"], "secret_t": secret.hex(),
+                            "confirmations": tip - h + 1}
+    return None
+
+
 # How deep the PARENT chain's block must be before a Sequentia transaction
 # anchored to it is treated as settled. Two Bitcoin blocks is the shortest
 # depth that survives an ordinary one-block reorg of the parent chain.

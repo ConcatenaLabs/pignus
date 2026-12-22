@@ -387,8 +387,358 @@ def main():
         if FAIL:
             print(open(os.path.join(root, "d.log")).read()[-3000:])
 
+    test_unfunded_quota_and_single_lot_responder(loan)
+
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
+
+
+def test_unfunded_quota_and_single_lot_responder(base_loan):
+    """Unfunded take quota across pending and signed states, unfunded signed TTL
+    expiry, expired reservation refusal on /v1/btc/presig, and single-lot
+    double-release prevention in `pignus-cli btc-respond`."""
+    import shutil
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pignus import btc_relay as R
+
+    print("\n== unfunded take quota, unfunded signed expiry, and single-lot responder guard ==")
+    root = tempfile.mkdtemp(prefix="btc-relay-guards-")
+    btc_utxos = {}
+    btc_tip = [200_000]
+    seq_tip = [100_000]
+
+    class StubBtc(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            m, p = req["method"], req.get("params") or []
+            res, err = None, None
+            if m == "getblockcount":
+                res = btc_tip[0]
+            elif m == "gettxout":
+                res = btc_utxos.get((p[0], int(p[1])))
+            elif m == "estimatesmartfee":
+                res = {"feerate": 0.0002}
+            elif m == "getmempoolinfo":
+                res = {"mempoolminfee": 0.00001}
+            else:
+                err = {"code": -32601, "message": m}
+            raw = json.dumps({"result": res, "error": err, "id": req.get("id")}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class StubSeq(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            m, p = req["method"], req.get("params") or []
+            res, err = None, None
+            if m == "getblockcount":
+                res = seq_tip[0]
+            elif m == "getwalletinfo":
+                res = {"walletname": "pignus"}
+            elif m == "getbalance":
+                res = {"11" * 32: 1_000_000}
+            elif m == "dumpassetlabels":
+                res = {"usdx": "11" * 32}
+            elif m in ("getrawmempool", "listunspent"):
+                res = []
+            elif m == "gettxout":
+                res = None
+            elif m == "getdescriptorinfo":
+                res = {"descriptor": p[0]}
+            elif m == "scantxoutset":
+                res = {"height": seq_tip[0], "unspents": []}
+            elif m == "getblockhash":
+                res = "%064x" % int(p[0])
+            elif m == "getblock":
+                res = {"hash": p[0], "height": seq_tip[0], "tx": []}
+            elif m == "getfeeexchangerates":
+                res = {"usdx": 100_000_000}
+            elif m == "getnetworkinfo":
+                res = {"relayfee": 0.000001}
+            else:
+                err = {"code": -32601, "message": m}
+            raw = json.dumps({"result": res, "error": err, "id": req.get("id")}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    port, bport, sport = free_port(), free_port(), free_port()
+    bsrv = ThreadingHTTPServer(("127.0.0.1", bport), StubBtc)
+    ssrv = ThreadingHTTPServer(("127.0.0.1", sport), StubSeq)
+    threading.Thread(target=bsrv.serve_forever, daemon=True).start()
+    threading.Thread(target=ssrv.serve_forever, daemon=True).start()
+
+    book_path = os.path.join(root, "book.json")
+    cfg = os.path.join(root, "pignusd.json")
+    json.dump({"listen": f"127.0.0.1:{port}", "book": book_path,
+               "oracle": "", "registry": "", "markets": [], "poll": 3600,
+               "trusted_proxies": ["127.0.0.1"],
+               "btc_rpc": {"url": f"http://127.0.0.1:{bport}"}},
+              open(cfg, "w"))
+    proc = subprocess.Popen([sys.executable, os.path.join(BIN, "pignusd"),
+                             "--config", cfg], stdout=subprocess.DEVNULL,
+                            stderr=open(os.path.join(root, "d.log"), "w"))
+    base = f"http://127.0.0.1:{port}"
+
+    def post_ip(url, body, ip=None):
+        hdrs = {"Content-Type": "application/json"}
+        if ip:
+            hdrs["X-Forwarded-For"] = ip
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    try:
+        for _ in range(60):
+            try:
+                get(base + "/healthz"); break
+            except Exception:
+                time.sleep(0.25)
+
+        lsec = A.new_secret()
+        lender_x = A.xonly_pubkey(lsec).hex()
+        loan = dict(base_loan, lender_x=lender_x)
+        code, offer10 = post(base + "/v1/btc/offers", {
+            "loan": loan, "lots": 10, "market": "BTC/USDX",
+            "offer_sig": R.sign_offer(lsec, loan, "BTC/USDX", 10)})
+        check("10-lot offer published for quota check", code == 200)
+
+        dest = "0014" + "44" * 20
+        signed_takes = []
+
+        def make_take(oid, idx, ip=None):
+            bsec = A.new_secret()
+            bx = A.xonly_pubkey(bsec).hex()
+            w = os.urandom(32)
+            hw = B.sha256(w).hex()
+            ptx = "%064x" % (0x9000 + idx)
+            ln0 = B.loan_from_dict(dict(loan, borrower_x=bx, h_w=hw,
+                                        borrower_prog="dd" * 20, borrower_ver=0))
+            body = {
+                "btc_offer_id": oid, "borrower_x": bx,
+                "borrower_seq_spk": "0014" + "dd" * 20,
+                "borrower_prog": "dd" * 20, "borrower_ver": 0,
+                "h_w": hw, "w_seq": 0, "prevault_txid": ptx, "prevault_vout": 0,
+                "prevault_value": str(ln0.prevault_value()),
+                "reclaim_dest": dest, "reclaim_fee": 3000,
+                "take_auth": R.sign_take(
+                    bsec, btc_offer_id=oid, borrower_x=bx, h_w=hw,
+                    borrower_prog="dd" * 20, borrower_ver=0,
+                    prevault_txid=ptx, prevault_vout=0)}
+            return bsec, ln0, ptx, post_ip(base + "/v1/btc/take", body, ip=ip)
+
+        # Open 4 takes from one client IP and advance ALL 4 to `signed` without
+        # broadcasting any Bitcoin funding.
+        attacker_ip = "198.51.100.42"
+        for i in range(4):
+            bsec, ln0, ptx, (c_tk, tk) = make_take(offer10["btc_offer_id"], i,
+                                                   ip=attacker_ip)
+            t_sec = A.new_secret()
+            ph, pt = B.sha256(t_sec).hex(), A.point(t_sec).hex()
+            post(base + "/v1/btc/hash", {
+                "take_id": tk["take_id"], "payment_hash": ph, "adaptor_point": pt,
+                "auth": R.sign_report(lsec, R.HASH_TAG, tk["take_id"],
+                                      payment_hash=ph, adaptor_point=pt)})
+            ln = B.loan_from_dict(dict(B.loan_to_dict(ln0), payment_hash=ph,
+                                       adaptor_point=pt))
+            post(base + "/v1/btc/presig", {
+                "take_id": tk["take_id"],
+                "upgrade_presig": B.presign_upgrade(ln, ptx, 0, bsec).hex()})
+            vtxid = B.upgrade_tx(ln, ptx, 0).txid()
+            asig = A.sign(lsec, B.sighash_for(
+                ln, B.reclaim_tx(ln, vtxid, 0, bytes.fromhex(dest), 3000),
+                "reclaim")).hex()
+            post(base + "/v1/btc/adaptor", {
+                "take_id": tk["take_id"], "adaptor_point": pt,
+                "payment_hash": ph, "adaptor_sig": asig,
+                "auth": R.sign_report(lsec, R.ADAPTOR_TAG, tk["take_id"],
+                                      adaptor_point=pt, payment_hash=ph,
+                                      adaptor_sig=asig)})
+            signed_takes.append((tk["take_id"], ln, ptx))
+
+        check("all 4 takes reached signed without Bitcoin funding",
+              all(get(base + f"/v1/btc/take/{tid}")["status"] == "signed"
+                  for tid, _, _ in signed_takes))
+        _, _, _, (c5, r5) = make_take(offer10["btc_offer_id"], 50, ip=attacker_ip)
+        check("a 5th unfunded take from the same client IP is refused with 429 "
+              "even after the first 4 moved to signed",
+              c5 == 429 and "waiting for their Bitcoin funding" in r5.get("error", ""),
+              f"{c5} {r5}")
+        _, _, _, (c_other, _) = make_take(offer10["btc_offer_id"], 51,
+                                          ip="198.51.100.99")
+        check("another client IP is unaffected and can still take an open lot",
+              c_other == 200)
+
+        # Once one of the client's signed takes appears on Bitcoin, `btc_funded`
+        # flips true and frees a quota slot for that client.
+        tid0, ln_0, ptx0 = signed_takes[0]
+        btc_utxos[(ptx0, 0)] = {
+            "value": ln_0.prevault_value() / 1e8,
+            "scriptPubKey": {"hex": ln_0.prevault_spk().hex()},
+            "confirmations": 0}
+        _, _, _, (c6, _) = make_take(offer10["btc_offer_id"], 52, ip=attacker_ip)
+        check("funding a signed pre-vault on Bitcoin marks btc_funded and frees "
+              "the client's quota",
+              c6 == 200 and get(base + f"/v1/btc/take/{tid0}").get("btc_funded") is True)
+
+        # Single-lot double-release check against `pignus-cli btc-respond`:
+        # When two takes of a 1-lot offer are both `pending`, `sign_pass` signs
+        # ONLY the first and refuses the second immediately and on later polls.
+        lkey = os.path.join(root, "lender.key")
+        with open(lkey, "w") as f:
+            f.write(lsec.hex() + "\n")
+        os.chmod(lkey, 0o600)
+        code, offer1 = post(base + "/v1/btc/offers", {
+            "loan": loan, "lots": 1, "market": "BTC/USDX",
+            "offer_sig": R.sign_offer(lsec, loan, "BTC/USDX", 1)})
+        check("1-lot offer published for responder double-release check",
+              code == 200)
+        oid1 = offer1["btc_offer_id"]
+
+        bA, lnA0, ptxA, (cA, tkA) = make_take(oid1, 101)
+        check("first take of 1-lot offer accepted", cA == 200)
+        # Age takeA past the 300s reservation lease on disk (by restarting pignusd
+        # around a timestamp edit) to prove two things:
+        #   1) an expired `reserved` take is refused on POST /v1/btc/presig (409),
+        #   2) if two takes ever reach `pending` on a 1-lot offer, `btc-respond`
+        #      signs a release for ONLY ONE of them.
+        tA_sec = A.new_secret()
+        phA, ptA = B.sha256(tA_sec).hex(), A.point(tA_sec).hex()
+        post(base + "/v1/btc/hash", {
+            "take_id": tkA["take_id"], "payment_hash": phA, "adaptor_point": ptA,
+            "auth": R.sign_report(lsec, R.HASH_TAG, tkA["take_id"],
+                                  payment_hash=phA, adaptor_point=ptA)})
+        lnA = B.loan_from_dict(dict(B.loan_to_dict(lnA0), payment_hash=phA,
+                                    adaptor_point=ptA))
+
+        proc.terminate(); proc.wait(timeout=10)
+        bk_raw = json.load(open(book_path))
+        bk_raw["btc_takes"][tkA["take_id"]]["created"] -= 400
+        json.dump(bk_raw, open(book_path, "w"))
+        proc = subprocess.Popen([sys.executable, os.path.join(BIN, "pignusd"),
+                                 "--config", cfg], stdout=subprocess.DEVNULL,
+                                stderr=open(os.path.join(root, "d.log"), "a"))
+        for _ in range(60):
+            try:
+                get(base + "/healthz"); break
+            except Exception:
+                time.sleep(0.25)
+
+        c_exp, r_exp = post(base + "/v1/btc/presig", {
+            "take_id": tkA["take_id"],
+            "upgrade_presig": B.presign_upgrade(lnA, ptxA, 0, bA).hex()})
+        check("POST /v1/btc/presig refuses an expired reservation with 409",
+              c_exp == 409 and "expired" in r_exp.get("error", ""),
+              f"{c_exp} {r_exp}")
+
+        # Now place two fresh `pending` takes on `oid1` and run `btc-respond`.
+        b1, ln1_0, ptx1, (c1, tk1) = make_take(oid1, 201)
+        check("fresh take on 1-lot offer succeeds after expired reservation freed the lot",
+              c1 == 200)
+
+        def run_responder():
+            return subprocess.run(
+                [sys.executable, os.path.join(BIN, "pignus-cli"),
+                 "btc-respond", "--lender-key", lkey, "--book", base,
+                 "--rpc", f"http://127.0.0.1:{sport}",
+                 "--rpc-user", "u", "--rpc-password", "p",
+                 "--btc-rpc", f"http://127.0.0.1:{bport}",
+                 "--btc-rpc-user", "u", "--btc-rpc-password", "p"],
+                capture_output=True, text=True)
+
+        run_responder()   # reserves tk1 and writes its secret to lender.key.state.json
+        rev1 = get(base + f"/v1/btc/take/{tk1['take_id']}")
+        ln1 = B.loan_from_dict(dict(B.loan_to_dict(ln1_0),
+                                    payment_hash=rev1["payment_hash"],
+                                    adaptor_point=rev1["adaptor_point"]))
+        c_p1, _ = post(base + "/v1/btc/presig", {
+            "take_id": tk1["take_id"],
+            "upgrade_presig": B.presign_upgrade(ln1, ptx1, 0, b1).hex()})
+        check("first take moves to pending", c_p1 == 200)
+
+        # Seed a second `pending` take on the SAME 1-lot offer (simulating a
+        # hostile or out-of-sync relay presenting two pending takes at once)
+        # with a valid secret in the responder's state file so `sign_pass`
+        # reaches its lot cap check on both takes in the same pass.
+        b2, ln2_0, ptx2 = A.new_secret(), None, "%064x" % 0x9202
+        bx2 = A.xonly_pubkey(b2).hex()
+        hw2 = B.sha256(os.urandom(32)).hex()
+        t2_sec = A.new_secret()
+        ph2, pt2 = B.sha256(t2_sec).hex(), A.point(t2_sec).hex()
+        ln2 = B.loan_from_dict(dict(loan, borrower_x=bx2, h_w=hw2,
+                                    borrower_prog="dd" * 20, borrower_ver=0,
+                                    payment_hash=ph2, adaptor_point=pt2))
+        presig2 = B.presign_upgrade(ln2, ptx2, 0, b2).hex()
+        proc.terminate(); proc.wait(timeout=10)
+        bk_raw = json.load(open(book_path))
+        now_i = int(time.time())
+        bk_raw["btc_takes"]["secondtake0001"] = {
+            "take_id": "secondtake0001", "btc_offer_id": oid1,
+            "loan": B.loan_to_dict(ln2), "borrower_x": bx2,
+            "prevault_txid": ptx2, "prevault_vout": 0,
+            "prevault_value": str(ln2.prevault_value()),
+            "prevault_spk": ln2.prevault_spk().hex(),
+            "reclaim_dest": dest, "reclaim_fee": 3000,
+            "take_auth": R.sign_take(
+                b2, btc_offer_id=oid1, borrower_x=bx2, h_w=hw2,
+                borrower_prog="dd" * 20, borrower_ver=0,
+                prevault_txid=ptx2, prevault_vout=0),
+            "payment_hash": ph2, "adaptor_point": pt2,
+            "upgrade_presig": presig2, "status": "pending",
+            "created": now_i - 5, "updated": now_i - 5}
+        json.dump(bk_raw, open(book_path, "w"))
+        st_path = lkey + ".state.json"
+        st_raw = json.load(open(st_path))
+        st_raw["secondtake0001"] = {"t": t2_sec.hex(), "payment_hash": ph2,
+                                    "btc_offer_id": oid1}
+        json.dump(st_raw, open(st_path, "w"))
+        proc = subprocess.Popen([sys.executable, os.path.join(BIN, "pignusd"),
+                                 "--config", cfg], stdout=subprocess.DEVNULL,
+                                stderr=open(os.path.join(root, "d.log"), "a"))
+        for _ in range(60):
+            try:
+                get(base + "/healthz"); break
+            except Exception:
+                time.sleep(0.25)
+
+        r_pass1 = run_responder()
+        r_pass2 = run_responder()
+        st_after = json.load(open(st_path))
+        signed_count = sum(1 for tid in (tk1["take_id"], "secondtake0001")
+                           if st_after.get(tid, {}).get("vault_txid"))
+        check("btc-respond signs a release for ONLY ONE take of a 1-lot offer "
+              "both within one pass and across consecutive passes",
+              signed_count == 1
+              and ("has already funded all 1 of its lots; not signing"
+                   in r_pass1.stderr + r_pass2.stderr),
+              f"signed_count={signed_count}\n{r_pass1.stderr}\n{r_pass2.stderr}")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        bsrv.shutdown()
+        ssrv.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -78,16 +78,17 @@ class OfferExists(ValueError):
     listing."""
 
 
-def _holds_lot(rec, now, take_ttl=1800, signed_ttl=6 * 3600):
+def _holds_lot(rec, now, take_ttl=1800, signed_ttl=6 * 3600,
+               unfunded_signed_ttl=900):
     """Whether a take is still holding one lot of its offer's principal.
 
     A take that ended without the principal going out holds nothing, and nor
     does a handshake the borrower walked away from: asking for a loan is free
     and anonymous, so an offer that stayed shut because somebody once asked
-    about it could be closed by anyone, for nothing. A SIGNED take does hold
-    its lot -- the lender has committed to that one -- but not for ever against
-    a taker who never funded anything. Everything past that point is money in
-    flight and holds its lot until the record is done with.
+    about it could be closed by anyone, for nothing. A SIGNED take holds its
+    lot only briefly until its pre-vault collateral actually appears on
+    Bitcoin, and for the full confirmation window once it has. Everything past
+    that point is money in flight and holds its lot until the record is done.
     """
     status = rec.get("status", "pending")
     if status in LOT_FREE:
@@ -96,7 +97,9 @@ def _holds_lot(rec, now, take_ttl=1800, signed_ttl=6 * 3600):
     if status in UNSIGNED:
         return not (take_ttl and age > take_ttl)
     if status == "signed":
-        return not (signed_ttl and age > signed_ttl)
+        signed_age = int(now) - int(rec.get("signed_at") or rec.get("created", now))
+        ttl = signed_ttl if rec.get("btc_funded") else unfunded_signed_ttl
+        return not (ttl and signed_age > ttl)
     return True
 
 
@@ -535,12 +538,14 @@ class Book:
         """A funded version 2 offer, at the coin that funds it. The id is the
         offer's own (its script); the record starts its line at that coin."""
         oid = offer.offer_id()
+        opening = {"txid": coin.txid, "vout": int(coin.vout), "amount": int(coin.amount),
+                   "spk": coin.spk, "event": "fund", "where": dict(where)}
         rec = {"offer_id": oid, "offer": offer.to_json(), "market": offer.terms.market,
                "spk": offer.script_pubkey(), "status": "open", "taken": 0,
+               "opening": dict(opening),
                "coin": {"txid": coin.txid, "vout": coin.vout, "amount": coin.amount, "confirmed":
                         where.get("in") == "block"},
-               "line": [{"txid": coin.txid, "vout": coin.vout, "amount": coin.amount, "spk": coin.spk,
-                         "event": "fund", "where": where}],
+               "line": [opening],
                "created": int(time.time())}
         with self._lock:
             old = self.offers_v2.get(oid)
@@ -553,6 +558,22 @@ class Book:
             self.offers_v2[oid] = rec
             self._save()
         return rec
+
+    def v2_loan_for_coin(self, terms, txid, vout):
+        """An already-tracked version 2 loan carrying `txid:vout`, if any."""
+        from . import vault2 as V2
+        key = V2.loan_key(V2.V2Terms.from_json(dict(terms.__dict__, borrower_spk="")),
+                          txid, vout)
+        with self._lock:
+            rec = self.loans_v2.get(key)
+            if rec is not None:
+                return dict(rec)
+            for r in self.loans_v2.values():
+                if any(st.get("txid") == txid and int(st.get("vout", -1)) == int(vout)
+                       for st in r.get("line", [])) and \
+                        V2.V2Terms.from_json(r["terms"]).borrower_hash == terms.borrower_hash:
+                    return dict(r)
+        return None
 
     def open_v2_loan(self, o, borrower_spk=""):
         """A loan opened at a vault coin: from a take the watcher read off the
@@ -627,22 +648,24 @@ class Book:
             return rec
 
     def btc_offer_lots_left(self, btc_offer_id, take_ttl=1800,
-                            signed_ttl=6 * 3600):
+                            signed_ttl=6 * 3600, unfunded_signed_ttl=900):
         """How many loans of this offer are still on the table.
 
         A take the lender never signed expires, because a borrower who walks
         away after asking must not hold a lender's offer shut for ever; one
-        that WAS signed keeps its lot much longer, because the lender has
-        committed to it. `_holds_lot` is where that is decided.
+        that WAS signed keeps its lot much longer once funded on Bitcoin.
+        `_holds_lot` is where that is decided.
 
         `lots_taken` counts the takes this book no longer keeps: forgetting an
         old record must not hand a lender's principal back out a second time,
         so a pruned take's lot is credited to the offer as it goes.
         """
         with self._lock:
-            return self._lots_left(btc_offer_id, take_ttl, signed_ttl)
+            return self._lots_left(btc_offer_id, take_ttl, signed_ttl,
+                                   unfunded_signed_ttl)
 
-    def btc_lots_left_all(self, take_ttl=1800, signed_ttl=6 * 3600):
+    def btc_lots_left_all(self, take_ttl=1800, signed_ttl=6 * 3600,
+                          unfunded_signed_ttl=900):
         """`btc_offer_lots_left` for every offer at once: one pass over the
         takes, not one per offer. The listing every open tab polls asked per
         offer, and takes are only ever pruned a month after they finish, so
@@ -651,7 +674,7 @@ class Book:
         with self._lock:
             held = {}
             for t in self.btc_takes.values():
-                if _holds_lot(t, now, take_ttl, signed_ttl):
+                if _holds_lot(t, now, take_ttl, signed_ttl, unfunded_signed_ttl):
                     oid = t.get("btc_offer_id")
                     held[oid] = held.get(oid, 0) + 1
             return {oid: max(0, int(rec.get("lots") or 1)
@@ -659,7 +682,8 @@ class Book:
                              - held.get(oid, 0))
                     for oid, rec in self.btc_offers.items()}
 
-    def _lots_left(self, btc_offer_id, take_ttl=1800, signed_ttl=6 * 3600):
+    def _lots_left(self, btc_offer_id, take_ttl=1800, signed_ttl=6 * 3600,
+                   unfunded_signed_ttl=900, except_take=None):
         """`btc_offer_lots_left` without the lock, for callers that hold it.
 
         The scan and the write that follows it have to be one step. Two takes
@@ -670,9 +694,11 @@ class Book:
         if rec is None:
             return 0
         now = int(time.time())
-        held = sum(1 for t in self.btc_takes.values()
-                   if t.get("btc_offer_id") == btc_offer_id
-                   and _holds_lot(t, now, take_ttl, signed_ttl))
+        held = sum(1 for tid, t in self.btc_takes.items()
+                   if tid != except_take
+                   and t.get("btc_offer_id") == btc_offer_id
+                   and _holds_lot(t, now, take_ttl, signed_ttl,
+                                  unfunded_signed_ttl))
         return max(0, int(rec.get("lots") or 1)
                    - int(rec.get("lots_taken") or 0) - held)
 
@@ -767,7 +793,7 @@ class Book:
             return True
 
     def put_btc_take(self, rec, lots_of=None, take_ttl=1800,
-                     signed_ttl=6 * 3600):
+                     signed_ttl=6 * 3600, unfunded_signed_ttl=900):
         """Record a new take, optionally claiming one lot of an offer.
 
         `lots_of` makes the last-lot check and the insert ONE step. Read
@@ -782,7 +808,7 @@ class Book:
         h_w = str((rec.get("loan") or {}).get("h_w", "")).lower()
         with self._lock:
             if lots_of is not None and self._lots_left(
-                    lots_of, take_ttl, signed_ttl) < 1:
+                    lots_of, take_ttl, signed_ttl, unfunded_signed_ttl) < 1:
                 raise ValueError("every lot of that offer is taken")
             txid = rec.get("prevault_txid")
             if txid:
@@ -803,6 +829,77 @@ class Book:
             self.btc_takes[rec["take_id"]] = rec
             self._save()
         return rec
+
+    def accept_btc_presig(self, take_id, upgrade_presig, take_ttl=1800,
+                          signed_ttl=6 * 3600, unfunded_signed_ttl=900,
+                          now=None):
+        """Record a borrower's advance signature on a `reserved` take, under
+        one lock, refusing an expired reservation or an offer with no free lot
+        left for this take."""
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            rec = self.btc_takes.get(take_id)
+            if rec is None:
+                return None
+            status = rec.get("status") or "requested"
+            if status == "pending":
+                if rec.get("upgrade_presig") != upgrade_presig:
+                    raise TakeMoved("this take already holds a different advance signature")
+            elif status != "reserved":
+                raise TakeMoved(f"take {take_id} is {status!r}, not awaiting an advance signature")
+            age = now - int(rec.get("created", now))
+            if take_ttl and age > take_ttl:
+                if status in UNSIGNED:
+                    rec["status"] = "expired"
+                    rec["updated"] = now
+                    self._save()
+                raise TakeMoved("this take's reservation has expired; open a fresh take")
+            oid = rec.get("btc_offer_id")
+            offer = self.btc_offers.get(oid) if oid else None
+            if offer is not None:
+                if offer.get("status", "open") != "open":
+                    raise TakeMoved("that offer is closed")
+                if self._lots_left(oid, take_ttl, signed_ttl,
+                                   unfunded_signed_ttl, except_take=take_id) < 1:
+                    raise TakeMoved("every lot of that offer is already taken")
+            rec["upgrade_presig"] = upgrade_presig
+            rec["status"] = "pending"
+            rec["presig_at"] = now
+            rec["updated"] = now
+            self._save()
+            return dict(rec)
+
+    def accept_btc_adaptor(self, take_id, take_ttl=1800, signed_ttl=6 * 3600,
+                           unfunded_signed_ttl=900, now=None, **fields):
+        """Record the lender's release signature atomically, verifying that a
+        pending take has not lost its lot to another borrower while idle."""
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            rec = self.btc_takes.get(take_id)
+            if rec is None:
+                return None
+            cur = rec.get("status") or "requested"
+            if cur in self.TAKE_TERMINAL:
+                raise TakeMoved(f"this take is {cur}, which is where it ends; it cannot become signed")
+            if cur == "pending":
+                oid = rec.get("btc_offer_id")
+                offer = self.btc_offers.get(oid) if oid else None
+                if offer is not None:
+                    if offer.get("status", "open") != "open":
+                        raise TakeMoved("that offer is closed")
+                    if self._lots_left(oid, take_ttl, signed_ttl,
+                                       unfunded_signed_ttl, except_take=take_id) < 1:
+                        raise TakeMoved("every lot of that offer is already taken")
+            a, b = self._rank(cur), self._rank("signed")
+            if a is not None and b is not None and b < a:
+                fields = {k: v for k, v in fields.items() if k != "status"}
+            else:
+                fields["status"] = "signed"
+                rec.setdefault("signed_at", now)
+            rec.update(fields)
+            rec["updated"] = now
+            self._save()
+            return dict(rec)
 
     # A take's status only ever moves FORWARD. Every report that sets one is a
     # signature over `{take_id, fields}` with no nonce and no expiry, so it is
