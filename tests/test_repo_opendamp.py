@@ -116,14 +116,21 @@ def main():
         lender_sk, borrower_sk, issuer_sk = (A.new_secret() for _ in range(3))
         lender_x = A.xonly_pubkey(lender_sk).hex()
         borrower_x = A.xonly_pubkey(borrower_sk).hex()
+        issuer_x = A.xonly_pubkey(issuer_sk).hex()
         snap = os.path.join(root, "snapshot.json")
         json.dump({"v": 1, "asset": asset_a, "verifier_asset": asset_v,
                    "q": 100_000, "tree": "dmt-v1", "seq": 0,
-                   "issuer_update_key": A.xonly_pubkey(issuer_sk).hex(),
+                   "issuer_update_key": issuer_x,
                    "predicates": {"whitelist": {"entries": [lender_x, borrower_x]}},
                    "network": "regtest", "genesis": n.getblockhash(0)},
                   open(snap, "w"))
-        d = subprocess.run([od, "derive", "--snapshot", snap],
+        s = subprocess.run([od, "snapshot-sign", "--snapshot", snap,
+                            "--issuer-privkey", issuer_sk.hex(), "--out", snap],
+                           capture_output=True, text=True)
+        check("opendamp signs the policy snapshot", s.returncode == 0,
+              s.stderr[-300:])
+        d = subprocess.run([od, "derive", "--snapshot", snap,
+                            "--issuer-key", issuer_x],
                            capture_output=True, text=True)
         check("opendamp derives the policy's covenants", d.returncode == 0,
               d.stderr[-300:])
@@ -258,7 +265,7 @@ def main():
 
         # --- 4. the lender signs the OpenDAMP inputs -------------------------
         c = subprocess.run([od, "transfer-cosign", "--snapshot", snap,
-                            "--transaction", skel,
+                            "--issuer-key", issuer_x, "--transaction", skel,
                             "--sender-privkey", lender_sk.hex(), "--out",
                             os.path.join(root, "settle.signed.unused.json")],
                            capture_output=True, text=True)
@@ -266,13 +273,13 @@ def main():
               c.returncode == 0 and "p4x6" in c.stderr, c.stderr[-400:])
         signed = os.path.join(root, "settle.signed.json")
         c = subprocess.run([od, "transfer-cosign", "--snapshot", snap,
-                            "--transaction", skel2,
+                            "--issuer-key", issuer_x, "--transaction", skel2,
                             "--sender-privkey", lender_sk.hex(), "--out", signed],
                            capture_output=True, text=True)
         check("and the borrower-signed document the same way, saying what it signs",
               c.returncode == 0 and "paid to others" in c.stderr, c.stderr[-400:])
         wrong = subprocess.run([od, "transfer-cosign", "--snapshot", snap,
-                                "--transaction", skel,
+                                "--issuer-key", issuer_x, "--transaction", skel,
                                 "--sender-privkey", borrower_sk.hex()],
                                capture_output=True, text=True)
         check("and refuses a key that owns no input of it",
