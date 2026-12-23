@@ -65,8 +65,9 @@ than `rescan_depth` cannot reach the gap at all; start it once with
 spent, a vault that closed, a cross-chain take that ended. The chain is the
 record and this book is an index of it, so nothing pruned is lost -- but every
 list is rendered from end to end on every read, and a record nothing can happen
-to any more pays that for ever. Anything still open is kept whatever its age,
-and a zero keeps everything.
+to any more pays that for ever. Anything still open is kept whatever its age
+-- a claimed take whose secret is not yet recorded among it -- and a zero
+keeps everything.
 `trusted_proxies` are the peers whose `X-Forwarded-For` this daemon believes,
 which is how the write rate limit is keyed per client behind a reverse proxy;
 a request arriving from a trusted proxy WITHOUT that header is the box's own
@@ -2259,7 +2260,10 @@ class Service:
         principal went out, until its repayment is claimed AND the secret that
         releases the borrower's collateral is recorded. A `repaid` take is
         looked at again on every pass, because the block that repaid it can be
-        undone; a `claimed` one until its secret is buried and recorded."""
+        undone; a `claimed` one until its secret is buried and recorded. The
+        book does not prune a `claimed` take before then either (see
+        `Book.prune`), so a take is never forgotten while this still has
+        something to find for it."""
         st = take.get("status")
         if st not in PRINCIPAL_OUT or not take.get("payment_hash"):
             return False
@@ -2272,7 +2276,7 @@ class Service:
         Recorded when the take was opened, from this book's own node. A take
         recorded before that was kept is given one from its creation time and
         the chain's median time, and the scanner keeps it in the take's
-        coverage so it is worked out once."""
+        coverage once a walk has run, so it is worked out once."""
         if take.get("repay_start_height") is not None:
             return max(0, int(take["repay_start_height"]))
         cov = take.get("repay_scan") or {}
@@ -2290,22 +2294,23 @@ class Service:
             return None
 
     def _repay_floor(self, take, start):
-        """Where this pass's claim walk must start: just above the take's
-        watermark when the chain still holds the watermark's block, its start
-        otherwise. None when the start is unknown."""
+        """Where this pass's claim walk must start, and the watermark it
+        starts above: `(through + 1, (through, hash))` when the chain still
+        holds the watermark's block, `(start, None)` otherwise.
+        `(None, None)` when the start is unknown."""
         if start is None:
-            return None
+            return None, None
         cov = take.get("repay_scan") or {}
         through = cov.get("through")
         if through is None or cov.get("from") is None \
                 or int(cov["from"]) > start or int(through) < start:
-            return start
+            return start, None
         try:
             if self.node.getblockhash(int(through)) == cov.get("hash"):
-                return int(through) + 1
+                return int(through) + 1, (int(through), cov["hash"])
         except Exception:                               # noqa: BLE001
             pass
-        return start
+        return start, None
 
     def repay_reorg_margin(self):
         """How far below the tip the watermark sits: BTC_REPAY_REORG_MARGIN,
@@ -2316,14 +2321,29 @@ class Service:
         return min(BTC_REPAY_REORG_MARGIN,
                    max(0, int(self.back_scan_cap) // 2))
 
-    def _repay_coverage(self, start, through):
-        """The watermark for a take whose blocks `start`..`through` have all
-        been walked: kept `repay_reorg_margin()` below the tip, so the next
-        pass walks the newest blocks again whatever happened to them."""
+    @staticmethod
+    def _repay_coverage(start, floor, through, walked):
+        """The watermark after a walk that examined every block from `floor`
+        up past `through` (`through` kept `repay_reorg_margin()` below the
+        tip by the caller, so the next pass walks the newest blocks again
+        whatever happened to them), or None to leave the take's watermark as
+        it is.
+
+        Its hash is the one the walk read for block `through`, in the same
+        step as the block (`walked`, see `find_claim_in_blocks`), never one
+        asked for afterwards: a reorg between the two would record one
+        chain's hash over another chain's blocks. A `through` below `floor`
+        is already under the watermark the walk started from, which stays;
+        and a block between `floor` and `through` that the walk did not
+        examine means nothing moves."""
         if start is None or through < start:
             return {"from": start, "through": None, "hash": None}
+        if through < floor:
+            return None
+        if any(h not in walked for h in range(int(floor), int(through) + 1)):
+            return None
         return {"from": start, "through": int(through),
-                "hash": self.node.getblockhash(int(through))}
+                "hash": walked[int(through)][0]}
 
     def check_btc_repayment(self, tid, block_cache=None):
         """One take's repayment, looked at once: "checked", "failed" (an RPC
@@ -2349,27 +2369,37 @@ class Service:
             loan = self.btc_take_loan(take)
             start = self.btc_repay_start(take)
             tip = int(self.node.getblockcount())
-            floor = self._repay_floor(take, start)
+            floor, covered = self._repay_floor(take, start)
             short = start is not None and tip - floor + 1 > cap
             found, complete = None, False
+            walked = {}
             try:
                 found = BC.repayment_on_chain(
                     self.node, loan, repay_txid=take.get("repay_txid"),
                     repay_vout=int(take.get("repay_vout", 0) or 0),
                     since_height=floor, scan_depth=cap,
-                    block_cache=block_cache)
+                    block_cache=block_cache, covered=covered, walked=walked)
                 complete = True
             except BC.RepaymentScanIncomplete:
                 if not short:
                     raise
+            # The watermark moves only over blocks this pass examined, one
+            # contiguous span of them from `floor` up. A repayment an earlier
+            # check answered with (the reported outpoint, the UTXO set, the
+            # mempool) ran no walk at all, and a claim the walk found stopped
+            # it short of `floor`; either way the watermark stays where it
+            # is, so a reorg that undoes what was found is followed by a
+            # walk of every block it never covered.
             coverage = None
             if found is None and short:
                 # Catching up: the blocks from the watermark are more than
                 # one pass may walk. Walk the oldest of them, move the
                 # watermark, and say the take is not yet looked at in full.
                 hi = min(floor + cap - 1, tip)
+                walked = {}
                 hit = BC.find_claim_in_blocks(self.node, loan.payment_hash,
-                                              floor, hi, block_cache)
+                                              floor, hi, block_cache,
+                                              walked=walked)
                 if hit is not None:
                     h, ctx, vin, secret = hit
                     found = {"state": "claimed",
@@ -2379,11 +2409,23 @@ class Service:
                              "secret_t": secret.hex(),
                              "confirmations": tip - h + 1}
                 else:
+                    BC.check_walk_anchor(walked, covered, floor)
                     coverage = self._repay_coverage(
-                        start, min(hi, tip - self.repay_reorg_margin()))
-            elif complete:
+                        start, floor,
+                        min(hi, tip - self.repay_reorg_margin()), walked)
+            elif found is None and complete:
                 coverage = self._repay_coverage(
-                    start, tip - self.repay_reorg_margin())
+                    start, floor, tip - self.repay_reorg_margin(), walked)
+            if found is None and complete and (
+                    take.get("status") == "repaid"
+                    or take.get("repay_txid") or take.get("repaid_txid")):
+                # Whether a repayment is GONE is a question about the
+                # mempool's contents, not the deadline: a repayment past it
+                # is ignored by the search above (it does not stop a
+                # seizure) but one a reorg put back is still there.
+                lingering = BC.repayment_in_mempool(self.node, loan)
+            else:
+                lingering = None
         except Exception as e:                          # noqa: BLE001
             # Said once per reason: a take that cannot be checked is looked
             # at again every pass, and the same line every thirty seconds is
@@ -2417,11 +2459,17 @@ class Service:
                       "repaid_txid": found["txid"]}
             if int(found.get("confirmations") or 0) >= 1:
                 fields["status"] = "repaid"
+        elif lingering is not None:
+            # Past the deadline, so it does not count against a seizure --
+            # but it is in the mempool, so it is not gone either. A `repaid`
+            # take stays `repaid` and a hint stays, until it confirms or
+            # leaves.
+            pass
         elif take.get("status") == "repaid":
             # Looked at in full, and the repayment that made this take
-            # `repaid` is nowhere: not unspent, not claimed, not in the
-            # mempool. The block that held it was undone. Put the take back
-            # where it was, or a reorg would block its seizure for ever.
+            # `repaid` is nowhere: not unspent, not claimed, not physically
+            # in the mempool. The block that held it was undone. Put the take
+            # back where it was, or a reorg would block its seizure for ever.
             reorg = True
         elif take.get("status") in ("disbursed", "live") \
                 and (take.get("repay_txid") or take.get("repaid_txid")):

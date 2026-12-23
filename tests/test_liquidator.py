@@ -563,10 +563,55 @@ def v2_composed_floor_cases():
     price = 55_000_000
 
     class Node:
+        """A wallet node: preparing coins is createrawtransaction, then
+        fundrawtransaction (which picks the fee, `prep_fee` atoms of the
+        asset named), blind, sign, send. A sent preparation's outputs
+        become explicit coins."""
+
         def __init__(self):
             self.rates = {"gold": COIN, "usdx": COIN}
             self.sent = 0
+            self.signed = 0
             self.unspent = []
+            self.prep_fee = 700
+            self.funded = []
+
+        def createrawtransaction(self, inputs, outs):
+            return json.dumps({"outs": outs, "fee": None})
+
+        def fundrawtransaction(self, raw, opts):
+            tx = json.loads(raw)
+            tx["fee"] = [opts["fee_asset"], self.prep_fee]
+            self.funded.append(tx)
+            return {"hex": json.dumps(tx), "fee": self.prep_fee / COIN,
+                    "changepos": -1}
+
+        def decoderawtransaction(self, raw):
+            tx = json.loads(raw)
+            vout = [{"value": float(v), "asset": o["asset"], "n": i,
+                     "scriptPubKey": {"hex": "0014" + "00" * 20}}
+                    for i, o in enumerate(tx["outs"])
+                    for k, v in o.items() if k != "asset"]
+            if tx["fee"]:
+                vout.append({"value": tx["fee"][1] / COIN, "asset": tx["fee"][0],
+                             "n": len(vout), "scriptPubKey": {"hex": "", "type": "fee"}})
+            return {"vout": vout}
+
+        def blindrawtransaction(self, raw):
+            return raw
+
+        def signrawtransactionwithwallet(self, raw):
+            self.signed += 1
+            return {"hex": raw, "complete": True}
+
+        def sendrawtransaction(self, raw):
+            self.sent += 1
+            for o in json.loads(raw)["outs"]:
+                amount = next(v for k, v in o.items() if k != "asset")
+                self.unspent.append({"txid": "%064x" % (1000 + len(self.unspent)),
+                                     "vout": 0, "spendable": True,
+                                     "asset": o["asset"], "amount": amount})
+            return "%064x" % self.sent
 
         def dumpassetlabels(self):
             return {"gold": gold, "usdx": usdx}
@@ -588,10 +633,6 @@ def v2_composed_floor_cases():
 
         def getaddressinfo(self, a):
             return {"unconfidential": a}
-
-        def sendtoaddress(self, **kw):
-            self.sent += 1
-            return "%064x" % self.sent
 
     node = Node()
     plan = V2.liquidation_plan(t, 350 * COIN, 160 * COIN, price)
@@ -672,7 +713,72 @@ def v2_composed_floor_cases():
     except V2.V2Error as e:
         check("preparing coins that would take the profit under the floor is "
               "refused before anything is broadcast",
-              node.sent == 0 and "not preparing coins" in str(e), str(e))
+              node.sent == 0 and node.signed == 0
+              and "not preparing coins" in str(e), str(e))
+
+    # The guard is handed the fee the funded preparing transaction carries,
+    # not the static estimate for a `fund` send -- and that fee, as paid, is
+    # what the composed transaction is then judged with.
+    from pignus import fees as F
+    estimate = F.fee_atoms(F.fee_table(node)["rates"][gold], F.VSIZE["fund"])
+    blinded = list(node.unspent)
+    for prep_fee, label in ((estimate * 7, "far above"), (estimate // 3, "below")):
+        node.unspent = list(blinded)
+        node.prep_fee = prep_fee
+        node.sent = node.signed = 0
+        node.funded.clear()
+        seen_fee = []
+        spent = {"cost": 0}
+        inner = L2._prep_guard(node, t, plan, price, 0, fa, fa_atoms, spent)
+
+        def watching(asset, atoms_, wants, inner=inner, seen_fee=seen_fee):
+            seen_fee.append((asset, atoms_))
+            return inner(asset, atoms_, wants)
+        V.select_funding(node, need, prep_fee_asset=fa, before_prepare=watching)
+        check(f"a preparing fee {label} the estimate is the one the guard "
+              f"judges", seen_fee == [(gold, prep_fee)] and node.sent == 1
+              and len(node.funded) == 1 and node.funded[0]["fee"] == [gold, prep_fee],
+              f"{seen_fee} {node.funded}")
+        check(f"and the one counted against the floor ({label})",
+              spent["cost"] == L2.fee_in_debt_atoms(node, t, gold, prep_fee),
+              str(spent))
+    check("one preparing transaction pays every asset short",
+          sorted(o["asset"] for o in node.funded[0]["outs"]) == sorted(need),
+          str(node.funded[0]["outs"]))
+
+    node.unspent = list(blinded)
+    node.prep_fee = estimate * 5
+    node.sent = 0
+    s, why = L2._compose_checked(node, t, plan, price, 0, fa, fa_atoms,
+                                 bytes.fromhex(taker), compose_funded)
+    paid = L2.fee_in_debt_atoms(node, t, gold, estimate * 5)
+    check("the composed transaction is judged with the preparing fee actually "
+          "paid", s is not None and node.sent == 1
+          and s.summary["prepare_cost"] == paid
+          and s.summary["profit"] == profit - paid,
+          f"{why} {getattr(s, 'summary', None)} paid={paid}")
+    node.unspent = list(blinded)
+    node.sent = 0
+    try:
+        L2._compose_checked(node, t, plan, price, profit - paid + 1, fa,
+                            fa_atoms, bytes.fromhex(taker), compose_funded)
+        check("a preparing fee that leaves the profit one atom under the "
+              "floor is never broadcast", False, "composed")
+    except V2.V2Error as e:
+        check("a preparing fee that leaves the profit one atom under the "
+              "floor is never broadcast", node.sent == 0, str(e))
+
+    node.unspent = list(blinded)
+    node.sent = node.signed = 0
+
+    def refuse(*_a):
+        raise RuntimeError("no")
+    try:
+        V.prepare_explicit(node, {usdx: 5_000}, gold, before_send=refuse)
+        check("prepare_explicit stops before signing when told to", False)
+    except RuntimeError:
+        check("prepare_explicit stops before signing when told to",
+              node.signed == 0 and node.sent == 0)
     spent = {"cost": 0}
     guard = L2._prep_guard(node, t, plan, price, 0, fa, fa_atoms, spent)
     guard(gold, 500, {usdx: 1})

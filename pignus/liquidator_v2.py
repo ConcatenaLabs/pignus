@@ -294,10 +294,14 @@ def composed_economics(node, terms, spend, plan, price, taker_spk_hex, fee_asset
 
 
 def _prep_guard(node, terms, plan, price, min_profit, fa, fa_atoms, spent):
-    """The check the wallet's coin selection makes before it broadcasts any
-    send that prepares an explicit coin: the liquidation, with that send's
-    fee added to what it costs, must still clear `min_profit`. `spent` keeps
-    the debt-asset total of the preparing fees accepted so far."""
+    """The check the wallet's coin selection makes before it signs or
+    broadcasts the transaction that prepares explicit coins: the liquidation,
+    with that transaction's fee added to what it costs, must still clear
+    `min_profit`. The fee it is handed is the one the funded preparing
+    transaction carries -- read off it, not estimated -- and is the fee then
+    paid (see `vault.prepare_explicit`). `spent` keeps the debt-asset total
+    of the preparing fees accepted so far, which is what the composed
+    transaction is judged with."""
     def guard(asset, atoms, wants):
         try:
             cost = fee_in_debt_atoms(node, terms, asset, atoms)
@@ -314,8 +318,10 @@ def _prep_guard(node, terms, plan, price, min_profit, fa, fa_atoms, spent):
 
 
 def _compose_checked(node, terms, plan, price, min_profit, fa, fa_atoms, taker_spk, compose):
-    """Compose with the judged fee, guarding every preparing send, and judge
-    the composed transaction again. Returns (spend, None) or (None, why)."""
+    """Compose with the judged fee, guarding every preparing transaction at
+    the fee it actually carries, and judge the composed transaction again
+    with those fees as its extra cost. Returns (spend, None) or (None,
+    why)."""
     spent = {"cost": 0}
     s = compose(fee_asset=fa, fee_amount=fa_atoms,
                 before_prepare=_prep_guard(node, terms, plan, price, min_profit, fa, fa_atoms, spent))

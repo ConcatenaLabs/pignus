@@ -62,7 +62,10 @@ UNSIGNED = frozenset(("requested", "reserved", "pending"))
 # one that never got past the ask -- a borrower who requests a loan and walks
 # away leaves a record no step of the handshake will ever touch again. Every
 # status in between is money in flight (a signature given, collateral funded, a
-# principal paid) and is kept whatever its age.
+# principal paid) and is kept whatever its age. A `claimed` take is finished
+# only once its `secret_t` is recorded: until then the borrower has not been
+# handed what releases their collateral, and the repayment scanner is still
+# looking for it, so pruning keeps it (see `_awaiting_secret`).
 FINISHED_TAKES = frozenset(("claimed", "refunded", "aborted", "expired",
                             "requested", "reserved"))
 # Takes whose principal has gone out: the loan is running or being settled,
@@ -73,6 +76,14 @@ PRINCIPAL_OUT = frozenset(("disbursed", "live", "repaid", "claimed"))
 # this set is one nothing further happens to.
 TAKE_ACTIVE = frozenset(("requested", "reserved", "pending", "signed",
                          "disbursed", "live", "repaid"))
+
+
+def _awaiting_secret(rec):
+    """A claimed take whose claim's secret is not recorded yet: the lender
+    has the repayment, the borrower not yet the secret that releases their
+    collateral. Not finished, whatever its status says."""
+    return (rec.get("status") == "claimed"
+            and not str(rec.get("secret_t") or "").strip())
 
 
 def _unfunded(rec):
@@ -1243,7 +1254,9 @@ class Book:
         reading back how their loan ended does it in the days afterwards, not
         the months. An open offer, a live or unconfirmed vault, and a take with
         money in flight are kept at any age, and so is anything the book cannot
-        date. `max_age` of zero or less prunes nothing.
+        date. A `claimed` take whose `secret_t` is not recorded yet is money in
+        flight too -- the borrower's collateral waits on that secret -- and is
+        kept until it is. `max_age` of zero or less prunes nothing.
 
         `btc_commitments` is NEVER pruned, deliberately: a take is forgotten and
         a secret is not, and a commitment that became reusable would be one two
@@ -1273,7 +1286,7 @@ class Book:
             for tid, rec in list(self.btc_takes.items()):
                 ts = _last_touched(rec)
                 if rec.get("status", "pending") not in FINISHED_TAKES \
-                        or not ts or ts >= cutoff:
+                        or _awaiting_secret(rec) or not ts or ts >= cutoff:
                     continue
                 # The lot goes with it. A take that is still holding one of a
                 # lender's lots must keep holding it once the record is gone,

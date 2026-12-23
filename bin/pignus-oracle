@@ -1015,7 +1015,12 @@ class Oracle:
         -- or, when the book has walked the take's blocks itself and the
         block at its watermark is the one this node has at that height, the
         block above the watermark: everything below it is the chain the book
-        already looked at. (None, None) when nothing says where to start."""
+        already looked at. (None, None) when nothing says where to start.
+
+        A floor above the start is handed on with the watermark it stands on
+        (see `repayment_on_chain`'s `covered`): the walk from it must start on
+        that very block, and a node whose tip is below the floor has nothing
+        it could rule out unless its tip IS the watermark's block."""
         tk = take or {}
         start = None
         if repay_from is not None:
@@ -1069,8 +1074,11 @@ class Oracle:
         repay_vout = int((take or {}).get("repay_vout", 0) or 0)
         depth = int(repay_scan_depth or self.REPAY_SCAN_DEPTH)
         try:
+            covered = None
             try:
-                _start, floor = self._repay_floor(take, repay_from)
+                start, floor = self._repay_floor(take, repay_from)
+                if floor is not None and floor > start:
+                    covered = (floor - 1, (take or {})["repay_scan"]["hash"])
             except Exception:                           # noqa: BLE001
                 # Where to start is only needed to rule a claim OUT; the
                 # search below still finds whatever it can, and says it could
@@ -1080,7 +1088,8 @@ class Oracle:
                                            repay_txid=repay_txid,
                                            repay_vout=repay_vout,
                                            since_height=floor,
-                                           scan_depth=depth)
+                                           scan_depth=depth,
+                                           covered=covered)
         except _BC.RepaymentScanIncomplete as e:
             raise SystemExit(
                 f"REFUSED: Sequentia could not be searched in full for a "

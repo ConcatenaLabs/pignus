@@ -1387,24 +1387,44 @@ ten blocks when the take was opened; a take recorded before that was kept is
 given one from its `created` time less two hours, mapped to a height by the
 chain's median time -- and `repay_scan`, a watermark: `{"from", "through",
 "hash"}`, every block from `from` to `through` walked and the hash of block
-`through` when it was. Each pass walks from just above the watermark to the
-tip (from `from` when the chain no longer has that hash at that height, which
-is what a reorg below the watermark looks like), at most `back_scan_cap`
-blocks; the watermark is kept `reorg_margin` blocks below the tip (twenty, or
-half of `back_scan_cap` if that is less), so the newest blocks are walked
-again on every pass. A take with more unwalked blocks than one pass may walk
-has the oldest of them walked and its watermark moved, and is counted in
-`incomplete` rather than stamped, until it has caught up.
+`through` as the walk read it. Each pass walks from just above the watermark
+to the tip (from `from` when the chain no longer has that hash at that height,
+which is what a reorg below the watermark looks like), at most
+`back_scan_cap` blocks; the watermark is kept `reorg_margin` blocks below the
+tip (twenty, or half of `back_scan_cap` if that is less), so the newest blocks
+are walked again on every pass. A take with more unwalked blocks than one pass
+may walk has the oldest of them walked and its watermark moved, and is counted
+in `incomplete` rather than stamped, until it has caught up.
+
+The watermark moves only over blocks a pass actually examined, as one
+contiguous span from where the walk began. A pass that finds a repayment
+before walking -- the reported outpoint unspent, a match in the UTXO set or
+the mempool -- walks nothing, and one whose walk finds a claim stops there;
+both leave the watermark exactly where it was, so if a reorg later undoes what
+they found, the next pass walks every block the watermark never covered. The
+blocks one walk examines must be one chain: each block's `previousblockhash`
+is the hash the node names for the height below it, the lowest block walked
+must have the watermark's block as its parent, and the hash recorded is the
+one read with the block, never asked for afterwards. A walk the chain changes
+under is a failed check, and moves nothing. A walk that is to start above the
+node's tip -- a take whose start, or whose watermark, this node has not
+reached -- is a failed check too, unless the watermark's block is the tip
+itself, still with its recorded hash, and there is nothing left to walk.
 
 A `repaid` take is looked at again on every pass. When the repayment that made
-it `repaid` is nowhere -- not unspent, not claimed in any walked block, not in
-the mempool, with every check complete -- a reorg has undone it: the take goes
-back to the status it was repaid from (`live` or `disbursed`), its
-`repay_txid`, `repay_vout` and `repaid_txid` are cleared, and
-`repay_reorged` records what was undone. A node that cannot be asked, or a
+it `repaid` is nowhere -- not unspent, not claimed in any walked block, not
+physically in the mempool, with every check complete -- a reorg has undone it:
+the take goes back to the status it was repaid from (`live` or `disbursed`),
+its `repay_txid`, `repay_vout` and `repaid_txid` are cleared, and
+`repay_reorged` records what was undone. Physically: a repayment back in the
+mempool after `repay_deadline` does not count against a seizure (a
+zero-confirmation repayment only does before the deadline), but it is not
+gone either, so the take stays `repaid` -- and a `live` take's hint stays --
+until it confirms or leaves the mempool. A node that cannot be asked, or a
 scan that cannot complete, never does this. A claim's `secret_t`, read off the
 chain and checked against the loan's payment hash, is recorded once the claim
-has a confirmation.
+has a confirmation; until it is, a `claimed` take is still watched and the
+book's pruning keeps it, whatever its age.
 
 An oracle about to co-sign a seizure waits until the take's
 `repay_checked_at` is at or after the `now` of its first request, so the

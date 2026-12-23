@@ -1551,15 +1551,35 @@ def scan_utxos(node, descriptors, retries=SCAN_BUSY_RETRIES,
     return res
 
 
-def find_claim_in_blocks(node, payment_hash, lo, hi, block_cache=None):
+def find_claim_in_blocks(node, payment_hash, lo, hi, block_cache=None,
+                         walked=None):
     """The newest claim in blocks `hi` down to `lo` (inclusive) whose witness
     reveals the preimage of `payment_hash`, as `(height, tx, vin, secret)`, or
     None. `block_cache` (height -> (hash, block)) lets one pass over many
     loans read each block once; a cached block whose hash is no longer the
-    chain's at that height is read again."""
+    chain's at that height is read again.
+
+    The blocks walked are ONE chain or the walk raises
+    `RepaymentScanIncomplete`: each block's `previousblockhash` must be the
+    hash the node names for the height below it when that height is read,
+    and each block read must be the one asked for. A reorg landing part-way
+    through would otherwise pair the newer blocks of one chain with the older
+    blocks of another, and report a span as walked that no chain ever held.
+
+    `walked`, when given, is filled with height -> (hash, previousblockhash)
+    for every block examined, read in the same step as the block itself. A
+    caller that records a watermark takes its hash from here -- the block it
+    actually looked at -- never from a lookup made after the walk, when the
+    chain may already be another one."""
     phash = str(payment_hash or "").lower()
+    above = None            # the previousblockhash of the block just walked
     for h in range(int(hi), int(lo) - 1, -1):
         bh = node.getblockhash(h)
+        if above is not None and bh != above:
+            raise RepaymentScanIncomplete(
+                f"the chain changed while blocks {int(lo)}..{int(hi)} were "
+                f"walked: block {h + 1} follows {above}, but the node now "
+                f"names {bh} at height {h}")
         hit = block_cache.get(h) if block_cache is not None else None
         if hit is not None and hit[0] == bh:
             block = hit[1]
@@ -1567,6 +1587,13 @@ def find_claim_in_blocks(node, payment_hash, lo, hi, block_cache=None):
             block = node.getblock(bh, 2)
             if block_cache is not None:
                 block_cache[h] = (bh, block)
+        if block.get("hash") not in (None, bh):
+            raise RepaymentScanIncomplete(
+                f"asked for block {bh} at height {h}, the node answered with "
+                f"{block.get('hash')}")
+        above = block.get("previousblockhash")
+        if walked is not None:
+            walked[h] = (bh, above)
         for tx in block.get("tx", []):
             for vin in tx.get("vin", []):
                 secret = _preimage_from_witness(vin.get("txinwitness") or [],
@@ -1576,33 +1603,108 @@ def find_claim_in_blocks(node, payment_hash, lo, hi, block_cache=None):
     return None
 
 
+def check_walk_anchor(walked, covered, lo):
+    """Raise `RepaymentScanIncomplete` unless a walk that started at `lo`,
+    just above a caller's watermark `covered` = (through, hash), sits on the
+    block that watermark recorded.
+
+    A watermark says every block up to `through` was walked, on the chain
+    whose block `through` is `hash`. A walk from `through + 1` extends that
+    only if the block it started from names `hash` as its parent; otherwise
+    the chain below the walk changed after the watermark was checked, and
+    the two spans are of different chains."""
+    if covered is None or int(lo) != int(covered[0]) + 1:
+        return
+    got = (walked or {}).get(int(lo))
+    if got is None:
+        return
+    if got[1] is not None and got[1] != covered[1]:
+        raise RepaymentScanIncomplete(
+            f"block {int(lo)} no longer follows the watermark's block "
+            f"{covered[1]} at height {int(covered[0])}: the chain below this "
+            f"walk changed after the watermark was checked")
+
+
+def _mempool_repayment(mem_txs, loan, spk, want):
+    """An output in `mem_txs` paying exactly `want` of `loan.debt_asset` to
+    `spk` and not spent by another of them, as a zero-confirmation
+    `{"state": "repaid", ...}`, or None. Says nothing about the deadline."""
+    mem_spent = {(vin.get("txid"), int(vin.get("vout", -1)))
+                 for tx in mem_txs for vin in tx.get("vin", [])}
+    for tx in mem_txs:
+        for o in tx.get("vout", []):
+            n_idx = int(o.get("n", 0))
+            if (tx.get("txid"), n_idx) in mem_spent or "value" not in o:
+                continue
+            if o.get("scriptPubKey", {}).get("hex") != spk:
+                continue
+            if o.get("asset") not in (None, loan.debt_asset):
+                continue
+            if _atoms(o["value"]) == want:
+                return {"state": "repaid", "txid": str(tx["txid"]).lower(),
+                        "vout": n_idx, "confirmations": 0}
+    return None
+
+
+def repayment_in_mempool(node, loan):
+    """A repayment output of `loan` sitting unspent in `node`'s mempool right
+    now, as `{"state": "repaid", "txid", "vout", "confirmations": 0}`, or
+    None -- WHATEVER the loan's deadline says.
+
+    `repayment_on_chain` ignores a zero-confirmation repayment once the
+    deadline has passed, because one that arrives that late does not stop a
+    seizure. That is a rule about what counts, not about what exists: a
+    repayment that confirmed in time and was put back in the mempool by a
+    reorg is still there, and this is how a caller deciding whether a
+    repayment is GONE tells the two apart. RPC failures propagate."""
+    if not loan.payment_hash:
+        return None
+    return _mempool_repayment(mempool_transactions(node), loan,
+                              loan.repayment_spk().hex(), int(loan.debt))
+
+
 def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
                        since_height=None, scan_depth=SPEND_SCAN_DEPTH,
-                       block_cache=None):
+                       block_cache=None, covered=None, walked=None):
     """Inspect Sequentia `node` directly for any active or claimed repayment of
     `loan`, without relying on a transaction index or any party's report.
 
     Checks `repay_txid:repay_vout` when given, scans confirmed UTXOs at
-    `loan.repayment_spk()` via `scantxoutset`, checks the mempool for either an
-    unspent repayment output or a claim witness revealing the preimage of
-    `loan.payment_hash`, and walks blocks for a confirmed claim revealing that
-    preimage.
+    `loan.repayment_spk()` via `scantxoutset`, checks the mempool for a claim
+    witness revealing the preimage of `loan.payment_hash` and -- only before
+    `loan.repay_deadline`, since one that arrives later does not count against
+    a seizure -- for an unspent zero-confirmation repayment output, and walks
+    blocks for a confirmed claim revealing that preimage. (Whether such a late
+    repayment is physically in the mempool is `repayment_in_mempool`.)
 
-    The first three see everything that is there now. The last one is the
-    only way to see a repayment the lender has already CLAIMED -- the claim
-    spends the repayment, so it is in no UTXO set -- and it sees only the
-    blocks it walks. `since_height` is the lowest Sequentia height a claim of
-    this loan could be in (the loan's own start, or the height below which a
-    caller has already looked); the walk must reach it, and at most
-    `scan_depth` blocks are walked. When `since_height` is unknown (None), or
-    further back than `scan_depth` allows, nothing found raises
-    `RepaymentScanIncomplete` instead of returning None: absence is only ever
-    reported over a window that covers the whole of the loan.
+    The first three see everything that is there now, and the first of them
+    to find a repayment answers: the walk does not run, and no block is
+    examined. The walk is the only way to see a repayment the lender has
+    already CLAIMED -- the claim spends the repayment, so it is in no UTXO set
+    -- and it sees only the blocks it walks. `since_height` is the lowest
+    Sequentia height a claim of this loan could be in (the loan's own start,
+    or the height above a caller's watermark); the walk must reach it, and at
+    most `scan_depth` blocks are walked. Nothing found raises
+    `RepaymentScanIncomplete` instead of returning None when `since_height`
+    is unknown (None), further back than `scan_depth` allows, or above the
+    node's tip -- a node behind the chain the loan was recorded on cannot
+    rule a claim out -- so absence is only ever reported over a window that
+    covers the whole of the loan.
+
+    `covered` = (through, hash) is the caller's watermark when `since_height`
+    is `through + 1`: every block up to `through` already walked, on the
+    chain whose block `through` is `hash`. The walk must start on that block
+    (its lowest block's parent is `hash`), and a start just above the tip is
+    complete only when `through` IS the tip and still has that hash -- the
+    one case where there is nothing left to walk. `walked`, when given, is
+    filled with height -> (hash, previousblockhash) for every block the walk
+    examined (see `find_claim_in_blocks`); it stays empty when an earlier
+    check answered.
 
     Lets RPC failures propagate so callers fail closed, raises
-    `RepaymentScanIncomplete` for an incomplete UTXO scan, and raises
-    ValueError when the loan names no payout programs to build the repayment
-    address from.
+    `RepaymentScanIncomplete` for an incomplete UTXO scan or a chain that
+    changed under the walk, and raises ValueError when the loan names no
+    payout programs to build the repayment address from.
     """
     phash = str(loan.payment_hash or "").lower()
     if not phash:
@@ -1631,8 +1733,6 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
         return {"state": "repaid", "txid": str(u["txid"]).lower(),
                 "vout": int(u["vout"]), "confirmations": conf}
     mem_txs = mempool_transactions(node)
-    mem_spent = {(vin.get("txid"), int(vin.get("vout", -1)))
-                 for tx in mem_txs for vin in tx.get("vin", [])}
     for tx in mem_txs:
         for vin in tx.get("vin", []):
             secret = _preimage_from_witness(vin.get("txinwitness") or [],
@@ -1643,22 +1743,14 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
                         "claim_txid": tx["txid"], "secret_t": secret.hex(),
                         "confirmations": 0}
     if not int(loan.repay_deadline or 0) or tip < int(loan.repay_deadline):
-        for tx in mem_txs:
-            for o in tx.get("vout", []):
-                n_idx = int(o.get("n", 0))
-                if (tx.get("txid"), n_idx) in mem_spent or "value" not in o:
-                    continue
-                if o.get("scriptPubKey", {}).get("hex") != spk:
-                    continue
-                if o.get("asset") not in (None, loan.debt_asset):
-                    continue
-                if _atoms(o["value"]) == want:
-                    return {"state": "repaid", "txid": str(tx["txid"]).lower(),
-                            "vout": n_idx, "confirmations": 0}
+        got = _mempool_repayment(mem_txs, loan, spk, want)
+        if got is not None:
+            return got
     window_floor = max(0, tip - int(scan_depth) + 1)
     need = None if since_height is None else max(0, int(since_height))
     floor = window_floor if need is None else max(need, window_floor)
-    hit = find_claim_in_blocks(node, phash, floor, tip, block_cache)
+    seen = {} if walked is None else walked
+    hit = find_claim_in_blocks(node, phash, floor, tip, block_cache, walked=seen)
     if hit is not None:
         h, tx, vin, secret = hit
         return {"state": "claimed",
@@ -1671,11 +1763,21 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
             "no repayment found, but the height this loan started at is not "
             "known, so a claim older than the "
             f"{tip - floor + 1} block(s) walked cannot be ruled out")
+    if need > tip:
+        through = None if covered is None else int(covered[0])
+        if not (through == tip and need == tip + 1
+                and node.getblockhash(tip) == covered[1]):
+            raise RepaymentScanIncomplete(
+                f"no repayment found, but this node's tip {tip} is below "
+                f"block {need}, where the search was to start: a node behind "
+                f"the chain this loan was recorded on cannot rule a claim out")
+        return None
     if floor > need:
         raise RepaymentScanIncomplete(
             f"no repayment found in blocks {floor}..{tip}, but this loan could "
             f"have been repaid and claimed from block {need}: the "
             f"{int(scan_depth)}-block window does not reach back that far")
+    check_walk_anchor(seen, covered, need)
     return None
 
 

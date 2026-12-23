@@ -461,7 +461,7 @@ touches nothing.
 | `--loans FILE` | a JSON list of `{"terms": …, "txid": …, "vout": 0, "single_leaf": bool}` instead of a book |
 | `--taker-address` / `--taker-spk` | where seized collateral is paid |
 | `--fee-asset` / `--fee-amount` | the fee asset and atoms; by default the debt asset being spent, else anything held with a published rate |
-| `--min-profit ATOMS` | skip a seizure whose collateral, at the attested price, is worth less than this much more than the debt it pays AND the network fee it costs (default 0: never at a loss). The fee is priced with the same call the spend will use, so the two cannot drift. On a version 2 loan the transaction is composed at exactly the fee the decision was made at; any wallet send that prepares explicit coins for it is priced into the decision before it is broadcast; and the finished transaction's own fee, repayment and seizure are checked against the floor before it is signed |
+| `--min-profit ATOMS` | skip a seizure whose collateral, at the attested price, is worth less than this much more than the debt it pays AND the network fee it costs (default 0: never at a loss). The fee is priced with the same call the spend will use, so the two cannot drift. On a version 2 loan the transaction is composed at exactly the fee the decision was made at; when the wallet must first prepare explicit coins for it, the preparing transaction is built and funded first, and the fee it actually carries is priced into the decision before it is signed or broadcast (a preparation that would take the profit under the floor is never sent); and the finished transaction's own fee, repayment and seizure are checked against the floor -- with the preparing fee actually paid counted as a cost -- before it is signed |
 | `--max-attestation-age S` | ignore a price signed longer ago (default 600); the covenant cannot check recency, so the spender must |
 | `--allow-stale` | act on older prices anyway |
 | `--call-due` | also call loans past maturity, through DEFAULT |
@@ -1129,19 +1129,24 @@ spent it -- and is visible only in the block that holds the claim. So
 both sides keep to that. The book records each take's start
 (`repay_start_height`, its Sequentia tip less ten blocks when the take was
 opened) and walks each take's blocks from there once, keeping a watermark
-(`repay_scan`: the height walked to and that block's hash) so later passes
-walk only what is new; a take whose blocks are not all walked yet is not
-stamped checked. The oracle walks from just above the book's watermark when
-its own node has the same block at that height, and from the take's start
-otherwise, at most `--repay-scan-depth` blocks (2,000 by default); a start it
-cannot establish, or one further back than that, is a refusal, not a
-seizure. `--repay-from-height` names the start for a loan no book records.
+(`repay_scan`: the height walked to and that block's hash, as the walk read
+it) so later passes walk only what is new; a take whose blocks are not all
+walked yet is not stamped checked. The watermark moves only over blocks a
+walk examined, as one chain: a repayment found before any walk (the reported
+outpoint, the UTXO set, the mempool) leaves it where it was, and a walk the
+chain changes under moves nothing. The oracle walks from just above the
+book's watermark when its own node has the same block at that height, and
+from the take's start otherwise, at most `--repay-scan-depth` blocks (2,000
+by default); a start it cannot establish, one further back than that, or one
+above its own node's tip, is a refusal, not a seizure. `--repay-from-height` names the start for a loan no book records.
 An incomplete UTXO scan, a mempool transaction that could not be read, or any
 other RPC failure is a refusal too.
 
 A take marked `repaid` after one confirmation is not marked for good: the
 book looks at it again on every pass, and when the repayment is no longer
-unspent, claimed or in the mempool -- every check complete -- a reorg has
+unspent, claimed or physically in the mempool (one back there after the
+deadline does not count against a seizure, but is not gone either) -- every
+check complete -- a reorg has
 undone it, and the take goes back to `live` (`repay_reorged` records what was
 undone), so a seizure is not blocked for ever by a block that no longer
 exists. A node that cannot answer never does this.

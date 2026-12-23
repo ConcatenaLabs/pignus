@@ -842,7 +842,9 @@ class ChainSeq:
     """A Sequentia node with blocks, a mempool and a UTXO set, answering only
     as a node with no transaction index would. `hash_of` can be changed to
     model a reorg; `scan_answer` replaces scantxoutset's answer; `on_scan`
-    runs in the middle of a UTXO scan, which is where another writer lands."""
+    runs in the middle of a UTXO scan, which is where another writer lands;
+    `on_getblock(height)` runs as a block is read, which is where a reorg
+    lands part-way through a walk."""
 
     def __init__(self, tip=10_000):
         self.tip = tip
@@ -854,6 +856,7 @@ class ChainSeq:
         self.on_scan = None
         self.rawtx_error = None
         self.gettxout_error = None
+        self.on_getblock = None
         self.calls = []
 
     def _hash(self, h):
@@ -872,7 +875,16 @@ class ChainSeq:
     def getblock(self, bh, verbosity=2):
         h = int(bh[-8:], 16)
         self.calls.append(("getblock", h))
-        return {"hash": bh, "height": h, "tx": list(self.blocks.get(h, []))}
+        # The block as it was when its hash was handed out: its parent is
+        # the block below on THAT chain, whatever the node names now.
+        fork = int(bh[:-8], 16)
+        prev = None if h == 0 else "%056x%08x" % (
+            fork - self.salt.get(h, 0), h - 1)
+        block = {"hash": bh, "height": h, "previousblockhash": prev,
+                 "tx": list(self.blocks.get(h, []))}
+        if self.on_getblock is not None:
+            self.on_getblock(h)
+        return block
 
     def getblockheader(self, bh, verbose=True):
         h = int(bh[-8:], 16)
@@ -1342,6 +1354,346 @@ def reorg_cases(pignusd):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def watermark_cases(pignusd, oracle_mod):
+    print("\n== the watermark covers only blocks a walk examined, on one "
+          "chain ==")
+    work = tempfile.mkdtemp(prefix="pignus-watermark-")
+    try:
+        # An early match walks nothing, so it moves nothing. Here anyone's
+        # payment of exactly the debt to the repayment address confirms near
+        # the tip while the lender's real claim of the borrower's repayment
+        # sits in block 9640; the match is seen first, and the walk never
+        # runs. Had the watermark moved to 9980 (the tip less the margin)
+        # on that pass, a reorg taking the payment away would leave block
+        # 9980 in place, the next pass would walk only from 9981, and the
+        # take would go back to live with its claim never seen.
+        p = Party()
+        loan = p.loan()
+        node = ChainSeq(tip=10_000)
+        s = scan_service(pignusd, work, node, cap=1_000)
+        before = {"from": 9_500, "through": None, "hash": None}
+        tid = seat(s, p, "t1", repay_start_height=9_500,
+                   repay_scan=dict(before))
+        node.blocks[9_640] = [claim_tx("c4" * 32, "r4" * 32, p.t)]
+        node.utxos[("a4" * 32, 0)] = (repay_out(loan), 9_990)
+        check("(the watermark the old rule would have set is block 9980)",
+              node.tip - s.repay_reorg_margin() == 9_980)
+        node.calls.clear()
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("an early UTXO match makes the take repaid without walking a "
+              "block", got == "checked" and rec["status"] == "repaid"
+              and not [c for c in node.calls if c[0] == "getblock"],
+              f"{got} {json.dumps(rec)[:200]}")
+        check("and leaves its watermark exactly as it was",
+              rec.get("repay_scan") == before, str(rec.get("repay_scan")))
+        got = s.check_btc_repayment(tid)
+        check("however many passes see the same match",
+              s.book.btc_take(tid).get("repay_scan") == before,
+              str(s.book.btc_take(tid).get("repay_scan")))
+        # The reorg: blocks from 9985 up are replaced, and the payment in
+        # block 9990 with them. Block 9980 is untouched.
+        node.salt[9_985] = 1
+        del node.utxos[("a4" * 32, 0)]
+        node.calls.clear()
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        walked = sorted(c[1] for c in node.calls if c[0] == "getblock")
+        check("after a reorg removes the payment the scanner walks back to "
+              "the take's start", walked and walked[0] <= 9_640
+              and min(h for h in walked if h >= 9_500) <= 9_640,
+              str(walked[:3]))
+        check("and finds the historical claim in block 9640, never reading "
+              "the take as unrepaid", got == "checked"
+              and rec["status"] == "claimed"
+              and rec.get("claim_txid") == "c4" * 32
+              and rec.get("secret_t") == p.t.hex()
+              and not rec.get("repay_reorged"),
+              f"{got} {json.dumps(rec)[:240]}")
+
+        # A claim the walk finds stops the walk at that block: the blocks
+        # below it were not examined, so the watermark does not cover them.
+        q = Party()
+        tid2 = seat(s, q, "t2", repay_start_height=9_500,
+                    repay_scan=dict(before))
+        node.blocks[9_900] = [claim_tx("c5" * 32, "r5" * 32, q.t)]
+        got = s.check_btc_repayment(tid2)
+        rec = s.book.btc_take(tid2)
+        check("a claim found part-way down a walk leaves the watermark as it "
+              "was", got == "checked" and rec["status"] == "claimed"
+              and rec.get("repay_scan") == before,
+              f"{got} {rec.get('repay_scan')}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    print("\n== a search that starts above the node's tip is not an "
+          "absence ==")
+    p = Party()
+    loan = p.loan()
+    node = ChainSeq(tip=10_000)
+    try:
+        BC.repayment_on_chain(node, loan, since_height=10_010, scan_depth=2000)
+        check("tip 10000, start 10010: RepaymentScanIncomplete, not None",
+              False, "returned")
+    except BC.RepaymentScanIncomplete as e:
+        check("tip 10000, start 10010: RepaymentScanIncomplete, not None",
+              "10010" in str(e) and "10000" in str(e), str(e))
+    try:
+        BC.repayment_on_chain(node, loan, since_height=10_001, scan_depth=2000)
+        check("a start just above the tip with no watermark is incomplete "
+              "too", False, "returned")
+    except BC.RepaymentScanIncomplete:
+        check("a start just above the tip with no watermark is incomplete "
+              "too", True)
+    check("a validated watermark AT the tip leaves nothing to walk: complete",
+          BC.repayment_on_chain(node, loan, since_height=10_001,
+                                scan_depth=2000,
+                                covered=(10_000, node.getblockhash(10_000)))
+          is None)
+    for label, cov in (("a watermark whose hash is not the tip's",
+                        (10_000, "ff" * 32)),
+                       ("a watermark above the tip", (10_009, "ff" * 32))):
+        try:
+            BC.repayment_on_chain(node, loan, since_height=int(cov[0]) + 1,
+                                  scan_depth=2000, covered=cov)
+            check(f"{label} does not make it complete", False, "returned")
+        except BC.RepaymentScanIncomplete:
+            check(f"{label} does not make it complete", True)
+    node.utxos[("a6" * 32, 0)] = (repay_out(loan), 9_999)
+    got = BC.repayment_on_chain(node, loan, since_height=10_010)
+    check("a repayment the node does see is still reported",
+          got and got["state"] == "repaid", str(got))
+
+    work = tempfile.mkdtemp(prefix="pignus-lagging-")
+    try:
+        node = ChainSeq(tip=10_000)
+        s = scan_service(pignusd, work, node)
+        tid = seat(s, p, "t1", repay_start_height=10_010)
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("pignusd on a lagging node fails the check, stamping nothing",
+              got == "failed" and rec.get("repay_checked_at") is None
+              and not rec.get("repay_scan"), f"{got} {json.dumps(rec)[:200]}")
+        cov = {"from": 9_000, "through": 10_000,
+               "hash": node.getblockhash(10_000)}
+        tid2 = seat(s, Party(), "t2", repay_start_height=9_000,
+                    repay_scan=dict(cov))
+        got = s.check_btc_repayment(tid2)
+        check("but a take whose watermark is the tip itself is checked",
+              got == "checked"
+              and s.book.btc_take(tid2).get("repay_scan") == cov, got)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    o = oracle_mod.Oracle.__new__(oracle_mod.Oracle)
+    o.node = ChainSeq(tip=10_000)
+    got = ""
+    try:
+        o._repayment_absent_on_chain(
+            BC.loan_to_dict(loan), take=None, take_auth=p.take_auth,
+            offer_lots=p.lots, prevault_txid=p.prevault[0],
+            prevault_vout=p.prevault[1], repay_from=10_010)
+        got = "clear"
+    except SystemExit as e:
+        got = str(e)
+    check("the oracle on a lagging node refuses the seizure",
+          "searched in full" in got, got[:200])
+
+    print("\n== a watermark's hash is the block the walk read ==")
+    work = tempfile.mkdtemp(prefix="pignus-walkhash-")
+    try:
+        p = Party()
+        node = ChainSeq(tip=10_000)
+        s = scan_service(pignusd, work, node, cap=1_000)
+        tid = seat(s, p, "t1", repay_start_height=9_900)
+        margin = s.repay_reorg_margin()
+        through = node.tip - margin
+        chain_a = node.getblockhash(through)
+
+        def reorg_at_end(h):
+            # The walk reads downward; its last block is its first height.
+            # The chain changes the moment that block is read: everything
+            # the walk examined is of chain A, and a hash asked for after it
+            # would be chain B's.
+            if h == 9_900:
+                node.salt[9_950] = 3
+        node.on_getblock = reorg_at_end
+        got = s.check_btc_repayment(tid)
+        node.on_getblock = None
+        cov = s.book.btc_take(tid).get("repay_scan") or {}
+        check("a reorg right after the walk does not pair chain A's blocks "
+              "with chain B's hash",
+              got == "checked" and cov.get("through") == through
+              and cov.get("hash") == chain_a
+              and cov.get("hash") != node.getblockhash(through),
+              f"{got} {cov}")
+        node.calls.clear()
+        s.check_btc_repayment(tid)
+        walked = sorted(c[1] for c in node.calls if c[0] == "getblock")
+        check("so the next pass sees the watermark is not this chain's and "
+              "walks from the start", walked and walked[0] == 9_900,
+              str(walked[:3]))
+
+        q = Party()
+        tid2 = seat(s, q, "t2", repay_start_height=9_900)
+        before = dict(s.book.btc_take(tid2).get("repay_scan") or {})
+
+        def reorg_mid_walk(h):
+            if h == 9_960:
+                node.salt[9_940] = node.salt.get(9_940, 0) + 1
+        node.on_getblock = reorg_mid_walk
+        got = s.check_btc_repayment(tid2)
+        node.on_getblock = None
+        rec = s.book.btc_take(tid2)
+        check("a reorg part-way through a walk fails the check: the blocks "
+              "walked are not one chain", got == "failed"
+              and rec.get("repay_checked_at") is None
+              and (rec.get("repay_scan") or {}) == before,
+              f"{got} {rec.get('repay_scan')}")
+        try:
+            node.on_getblock = reorg_mid_walk
+            BC.find_claim_in_blocks(node, q.payment_hash, 9_900, node.tip)
+            check("find_claim_in_blocks refuses a walk across two chains",
+                  False, "returned")
+        except BC.RepaymentScanIncomplete as e:
+            check("find_claim_in_blocks refuses a walk across two chains",
+                  "changed" in str(e), str(e))
+        finally:
+            node.on_getblock = None
+
+        # The watermark is checked, then the chain below the walk changes
+        # before the walk reaches it: every block walked is of the new chain,
+        # but the lowest of them does not sit on the watermark's block.
+        r = Party()
+        good = {"from": 9_900, "through": 9_950,
+                "hash": node.getblockhash(9_950)}
+        tid3 = seat(s, r, "t3", repay_start_height=9_900,
+                    repay_scan=dict(good))
+
+        def reorg_under(*_a):
+            node.salt[9_950] = node.salt.get(9_950, 0) + 1
+        node.on_scan = reorg_under
+        got = s.check_btc_repayment(tid3)
+        rec = s.book.btc_take(tid3)
+        check("a walk that does not start on the watermark's block fails, "
+              "the watermark kept", got == "failed"
+              and rec.get("repay_scan") == good,
+              f"{got} {rec.get('repay_scan')}")
+        o = oracle_mod.Oracle.__new__(oracle_mod.Oracle)
+        o.node = ChainSeq(tip=10_000)
+        good = {"from": 9_000, "through": 9_950,
+                "hash": o.node.getblockhash(9_950)}
+        o.node.on_scan = lambda: o.node.salt.__setitem__(9_950, 9)
+        try:
+            o._repayment_absent_on_chain(
+                BC.loan_to_dict(r.loan()),
+                take={"repay_start_height": 9_000, "repay_scan": good},
+                take_auth=r.take_auth, offer_lots=r.lots,
+                prevault_txid=r.prevault[0], prevault_vout=r.prevault[1])
+            got = "clear"
+        except SystemExit as e:
+            got = str(e)
+        check("and the oracle refuses one too", "searched in full" in got,
+              got[:200])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def prune_secret_cases():
+    print("\n== a claimed take is not pruned before its secret is "
+          "recorded ==")
+    work = tempfile.mkdtemp(prefix="pignus-prune-")
+    try:
+        book = Book(os.path.join(work, "book.json"))
+        old = int(time.time()) - 90 * 24 * 3600
+        for tid, extra in (("no-secret", {}),
+                           ("blank-secret", {"secret_t": ""}),
+                           ("has-secret", {"secret_t": "ab" * 32}),
+                           ("refunded", {"status": "refunded"})):
+            rec = {"take_id": tid, "btc_offer_id": "none", "status": "claimed",
+                   "payment_hash": "cd" * 32, "created": old, "updated": old,
+                   "rev": 1}
+            rec.update(extra)
+            book.btc_takes[tid] = rec
+        dropped = book.prune(30 * 24 * 3600)["btc_takes"]
+        check("a claimed take still without its secret is kept, however old",
+              "no-secret" in book.btc_takes
+              and "blank-secret" in book.btc_takes, str(dropped))
+        check("and one with its secret recorded, like any finished take, goes",
+              "has-secret" not in book.btc_takes
+              and "refunded" not in book.btc_takes, str(dropped))
+        book.btc_takes["no-secret"]["secret_t"] = "ef" * 32
+        dropped = book.prune(30 * 24 * 3600)["btc_takes"]
+        check("once its secret is persisted it is pruned like the rest",
+              dropped == ["no-secret"], str(dropped))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def late_mempool_cases(pignusd):
+    print("\n== a repayment physically in the mempool is not gone, past the "
+          "deadline or not ==")
+    work = tempfile.mkdtemp(prefix="pignus-latemem-")
+    try:
+        p = Party()
+        loan = p.loan()
+        deadline = int(loan.repay_deadline)
+        node = ChainSeq(tip=deadline - 5)
+        s = scan_service(pignusd, work, node)
+        tid = seat(s, p, "t1", repay_start_height=deadline - 10)
+        node.utxos[("a7" * 32, 0)] = (repay_out(loan), node.tip)
+        got = s.check_btc_repayment(tid)
+        check("repaid in time", got == "checked"
+              and s.book.btc_take(tid)["status"] == "repaid", got)
+        # Past the deadline, a reorg puts the repayment back in the mempool.
+        node.tip = deadline + 3
+        node.salt[deadline - 5] = 1
+        node.utxos[("a7" * 32, 0)] = (repay_out(loan), None)
+        node.mempool["a7" * 32] = {"txid": "a7" * 32, "vin": [],
+                                   "vout": [dict(repay_out(loan), n=0)]}
+        check("(past the deadline the search does not count it against a "
+              "seizure)", BC.repayment_on_chain(
+                  node, loan, repay_txid="a7" * 32,
+                  since_height=deadline - 10) is None)
+        check("(but it is physically there)",
+              (BC.repayment_in_mempool(node, loan) or {}).get("txid")
+              == "a7" * 32)
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("a repaid take whose repayment is back in the mempool past the "
+              "deadline stays repaid", got == "checked"
+              and rec["status"] == "repaid"
+              and rec.get("repay_txid") == "a7" * 32
+              and not rec.get("repay_reorged"), json.dumps(rec)[:240])
+        node.mempool.clear()
+        del node.utxos[("a7" * 32, 0)]
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("once it has left the mempool too, the take goes back to live",
+              got == "checked" and rec["status"] == "live"
+              and (rec.get("repay_reorged") or {}).get("txid") == "a7" * 32,
+              json.dumps(rec)[:240])
+
+        q = Party()
+        tid2 = seat(s, q, "t2", repay_start_height=deadline - 10,
+                    repay_txid="a8" * 32, repay_vout=0,
+                    repaid_txid="a8" * 32)
+        node.mempool["a8" * 32] = {"txid": "a8" * 32, "vin": [],
+                                   "vout": [dict(repay_out(q.loan()), n=0)]}
+        node.utxos[("a8" * 32, 0)] = (repay_out(q.loan()), None)
+        got = s.check_btc_repayment(tid2)
+        check("a live take's late hint still in the mempool is kept",
+              got == "checked"
+              and s.book.btc_take(tid2).get("repay_txid") == "a8" * 32, got)
+        node.mempool.clear()
+        del node.utxos[("a8" * 32, 0)]
+        got = s.check_btc_repayment(tid2)
+        check("and cleared once it has left",
+              got == "checked" and not s.book.btc_take(tid2).get("repay_txid"),
+              got)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 # ----------------------------------------- one funding check of a take at once
 
 def funding_serial_cases(pignusd):
@@ -1771,6 +2123,9 @@ def main():
     snapshot_cases(pignusd)
     coverage_cases(pignusd, oracle_mod)
     reorg_cases(pignusd)
+    watermark_cases(pignusd, oracle_mod)
+    prune_secret_cases()
+    late_mempool_cases(pignusd)
     client_cap_cases(pignusd)
     responder_cases(cli)
     offline_book_cases()
