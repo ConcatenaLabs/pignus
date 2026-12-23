@@ -882,7 +882,7 @@ the BORROWER if the deadline passes with no settlement.
 A holder's `C_U` is their address under the asset's policy, a P2TR, and the
 32-byte program the commands take -- `repo-propose --borrower-cu`,
 `repo-verify --lender-cu`, `repo-settle --inspect --lender-cu` -- is the last
-32 bytes of the script `opendamp derive --snapshot <policy snapshot>` prints
+32 bytes of the script `opendamp derive --snapshot <policy snapshot> --issuer-key <issuer update key>` prints
 beside `C_U(<their key>)`.
 
 **Settlement takes the lender's OpenDAMP key.** The buyback spends two
@@ -932,7 +932,8 @@ pignus-cli repo-settle terms.json --txid <bond> --verifier <txid:vout> \
     --skeleton settle.json
 pignus-cli repo-settle terms.json --txid <bond> --inspect settle.json \
     --lender-cu <hex>                          # the lender, before signing
-opendamp transfer-cosign --snapshot <policy snapshot> --transaction settle.json \
+opendamp transfer-cosign --snapshot <policy snapshot> --issuer-key <issuer update key> \
+    --transaction settle.json \
     --sender-privkey <the lender's OpenDAMP key> --out settle.signed.json
 pignus-cli repo-settle terms.json --txid <bond> --attach settle.signed.json --broadcast
 ```

@@ -1449,6 +1449,7 @@ def cmd_repo_settle(args):
           "needs their OpenDAMP key and the issuer's current policy "
           "snapshot:\n"
           "    opendamp transfer-cosign --snapshot <policy snapshot> "
+          "--issuer-key <issuer update key> "
           f"--transaction {args.skeleton or 'settle.json'} "
           "--sender-privkey <the lender's OpenDAMP key> "
           "--out settle.signed.json\n"
