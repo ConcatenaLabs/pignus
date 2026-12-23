@@ -65,6 +65,21 @@ UNSIGNED = frozenset(("requested", "reserved", "pending"))
 # principal paid) and is kept whatever its age.
 FINISHED_TAKES = frozenset(("claimed", "refunded", "aborted", "expired",
                             "requested", "reserved"))
+# Takes whose principal has gone out: the loan is running or being settled,
+# and a repayment of it may be on Sequentia. The book's repayment scanner
+# watches these, and a lender's tools count them as money in flight.
+PRINCIPAL_OUT = frozenset(("disbursed", "live", "repaid", "claimed"))
+# Every status a take passes through before it can be over. A status outside
+# this set is one nothing further happens to.
+TAKE_ACTIVE = frozenset(("requested", "reserved", "pending", "signed",
+                         "disbursed", "live", "repaid"))
+
+
+def _unfunded(rec):
+    """A take holding a lot with no coin behind it yet: a step of the
+    handshake, or a signed take whose Bitcoin funding has not appeared."""
+    st = rec.get("status") or "requested"
+    return st in UNSIGNED or (st == "signed" and not rec.get("btc_funded"))
 
 
 class TakeMoved(ValueError):
@@ -76,6 +91,35 @@ class TakeMoved(ValueError):
 class OfferExists(ValueError):
     """That coin is already listed, and the request did not prove it owns the
     listing."""
+
+
+class ClientCapReached(ValueError):
+    """The client asking already holds as many unfunded takes as one client
+    may."""
+
+
+class Unlocated(ValueError):
+    """A coin whose transaction the node can place neither in a block nor in
+    the mempool. It cannot open anything: a listing made from it would be an
+    open offer, or a loan, that the chain does not show exists."""
+
+
+def _bump(rec, now=None):
+    """Stamp a take as changed: when, and one more revision. The revision is
+    what a reader that decided on a copy compares to know the take has not
+    moved since."""
+    rec["updated"] = int(time.time() if now is None else now)
+    rec["rev"] = int(rec.get("rev") or 0) + 1
+
+
+def _status_write(rec, fields):
+    """Apply `fields` to a take, remembering where a repayment moved it from,
+    so that a repayment a reorg undoes can be put back exactly."""
+    want = fields.get("status")
+    cur = rec.get("status") or "requested"
+    if want == "repaid" and cur != "repaid":
+        rec["repaid_from"] = cur
+    rec.update(fields)
 
 
 def _holds_lot(rec, now, take_ttl=1800, signed_ttl=6 * 3600,
@@ -537,6 +581,9 @@ class Book:
     def put_offer_v2(self, offer, coin, where):
         """A funded version 2 offer, at the coin that funds it. The id is the
         offer's own (its script); the record starts its line at that coin."""
+        if (where or {}).get("in") not in ("block", "mempool"):
+            raise Unlocated("the node places that coin's transaction neither in "
+                            "a block nor in the mempool; try again once it does")
         oid = offer.offer_id()
         opening = {"txid": coin.txid, "vout": int(coin.vout), "amount": int(coin.amount),
                    "spk": coin.spk, "event": "fund", "where": dict(where)}
@@ -580,6 +627,10 @@ class Book:
         chain, or registered by its borrower, who alone can name the payout
         script a close pays (the chain shows only its hash)."""
         from . import vault2 as V2
+        if (o.get("where") or {}).get("in") not in ("block", "mempool"):
+            raise Unlocated("the node places that vault coin's transaction "
+                            "neither in a block nor in the mempool; try again "
+                            "once it does")
         terms = o["terms"].with_borrower(borrower_spk, o.get("borrower_hash", ""))
         key = V2.loan_key(V2.V2Terms.from_json(dict(terms.__dict__, borrower_spk="")),
                           o["txid"], o["vout"])
@@ -792,21 +843,75 @@ class Book:
             self._save()
             return True
 
+    def client_tag(self, key):
+        """What a take records about the client that opened it: a keyed hash
+        of its address under a secret this book drew for itself, so the count
+        of a client's unfunded takes survives a restart without the book file
+        carrying anybody's address -- or a hash of one that could be reversed
+        by trying every address there is."""
+        if key is None:
+            return None
+        with self._lock:
+            salt = self.meta.get("client_salt")
+            if not salt:
+                salt = self.meta["client_salt"] = secrets.token_hex(16)
+                self._save()
+        return hmac.new(bytes.fromhex(salt), str(key).encode(),
+                        hashlib.sha256).hexdigest()[:32]
+
+    def _client_unfunded(self, tag, now, take_ttl, signed_ttl,
+                         unfunded_signed_ttl, except_take=None):
+        return [t["take_id"] for t in self.btc_takes.values()
+                if t.get("client_tag") == tag and t.get("take_id") != except_take
+                and _unfunded(t)
+                and _holds_lot(t, now, take_ttl, signed_ttl,
+                               unfunded_signed_ttl)]
+
+    def client_unfunded_takes(self, tag, take_ttl=1800, signed_ttl=6 * 3600,
+                              unfunded_signed_ttl=900, now=None):
+        """The ids of the takes `tag`'s client holds that still hold a lot
+        with no Bitcoin funding behind them, counted from the book itself."""
+        if tag is None:
+            return []
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            return self._client_unfunded(tag, now, take_ttl, signed_ttl,
+                                         unfunded_signed_ttl)
+
     def put_btc_take(self, rec, lots_of=None, take_ttl=1800,
-                     signed_ttl=6 * 3600, unfunded_signed_ttl=900):
+                     signed_ttl=6 * 3600, unfunded_signed_ttl=900,
+                     client_tag=None, client_cap=None):
         """Record a new take, optionally claiming one lot of an offer.
 
         `lots_of` makes the last-lot check and the insert ONE step. Read
         separately they are a race two borrowers can win at once, and the
         thing they would win is a second loan from a lender who offered one.
+        `client_cap` does the same for the client opening it (`client_tag`,
+        from `client_tag()`): its unfunded takes are counted and this one
+        recorded under one lock, and the tag is kept on the take, so neither a
+        burst of requests nor a restart lets one client past the cap.
         Raises ValueError when no lot is left, or when the commitment or the
-        funding outpoint is another loan's.
+        funding outpoint is another loan's, and ClientCapReached when the
+        client already holds `client_cap` unfunded takes.
         """
         rec["take_id"] = rec.get("take_id") or secrets.token_hex(12)
         rec["created"] = rec.get("created") or int(time.time())
         rec["status"] = rec.get("status") or "pending"
+        rec["rev"] = 1
         h_w = str((rec.get("loan") or {}).get("h_w", "")).lower()
         with self._lock:
+            if client_tag is not None and client_cap is not None:
+                held = self._client_unfunded(
+                    client_tag, int(time.time()), take_ttl, signed_ttl,
+                    unfunded_signed_ttl, except_take=rec["take_id"])
+                if len(held) >= int(client_cap):
+                    raise ClientCapReached(
+                        f"you already have {len(held)} cross-chain takes "
+                        "waiting for their Bitcoin funding to appear; "
+                        "broadcast those or wait for them to expire before "
+                        "opening more")
+            if client_tag is not None:
+                rec["client_tag"] = client_tag
             if lots_of is not None and self._lots_left(
                     lots_of, take_ttl, signed_ttl, unfunded_signed_ttl) < 1:
                 raise ValueError("every lot of that offer is taken")
@@ -851,7 +956,7 @@ class Book:
             if take_ttl and age > take_ttl:
                 if status in UNSIGNED:
                     rec["status"] = "expired"
-                    rec["updated"] = now
+                    _bump(rec, now)
                     self._save()
                 raise TakeMoved("this take's reservation has expired; open a fresh take")
             oid = rec.get("btc_offer_id")
@@ -865,7 +970,7 @@ class Book:
             rec["upgrade_presig"] = upgrade_presig
             rec["status"] = "pending"
             rec["presig_at"] = now
-            rec["updated"] = now
+            _bump(rec, now)
             self._save()
             return dict(rec)
 
@@ -897,7 +1002,7 @@ class Book:
                 fields["status"] = "signed"
                 rec.setdefault("signed_at", now)
             rec.update(fields)
-            rec["updated"] = now
+            _bump(rec, now)
             self._save()
             return dict(rec)
 
@@ -1003,8 +1108,8 @@ class Book:
                             f"this take is already {now}; a report that would "
                             f"move it back to {want} is one that has already "
                             f"been applied")
-            rec.update(fields)
-            rec["updated"] = int(time.time())
+            _status_write(rec, fields)
+            _bump(rec)
             self._save()
             return rec
 
@@ -1022,7 +1127,7 @@ class Book:
             if rec is None or (rec.get("status") or "requested") != status:
                 return None
             rec.update(fields)
-            rec["updated"] = int(time.time())
+            _bump(rec)
             self._save()
             return dict(rec)
 
@@ -1045,9 +1150,72 @@ class Book:
                 return False
             rec["status"] = "expired"
             rec["expired_at"] = now
-            rec["updated"] = now
+            _bump(rec, now)
             self._save()
             return True
+
+    def apply_repay_scan(self, take_id, rev, fields=None, checked_at=None,
+                         coverage=None, reorg=False):
+        """Record what a repayment scan found -- ONLY while the take is still
+        exactly the one the scan looked at.
+
+        The scanner reads a take, asks the node about it, and decides. While it
+        asks, a borrower's signed report may have recorded a repayment, or a
+        lender's a claim; a decision made on the older copy ("nothing found,
+        clear the hint") written over that would erase it. So every write here
+        is compare-and-set on the take's revision `rev`, which every other
+        write bumps: a take that moved is left alone, and returns None, for the
+        next pass to look at as it now is.
+
+        `checked_at` is stamped beside the fields, in the same record and the
+        same write, so a reader is never handed one take's state with another
+        state's freshness. `coverage` is the scan watermark (see pignusd's
+        repayment scanner); like `checked_at` it is bookkeeping and does not
+        bump the revision.
+
+        A status here only moves forward, except with `reorg`: a take marked
+        `repaid` whose repayment the chain no longer has -- not unspent, not
+        claimed, not in the mempool -- goes back to the status it was repaid
+        from, and its repayment fields are cleared. That is the one backward
+        step there is, and only the scanner, having looked, takes it.
+        """
+        with self._lock:
+            rec = self.btc_takes.get(take_id)
+            if rec is None or int(rec.get("rev") or 0) != int(rev):
+                return None
+            fields = dict(fields or {})
+            if reorg:
+                if (rec.get("status") or "") != "repaid":
+                    return None
+                back = rec.get("repaid_from") or "live"
+                if back not in ("disbursed", "live"):
+                    back = "live"
+                rec["repay_reorged"] = {
+                    "txid": rec.get("repay_txid") or rec.get("repaid_txid"),
+                    "vout": int(rec.get("repay_vout") or 0),
+                    "at": int(time.time())}
+                fields.update(status=back, repay_txid="", repay_vout=0,
+                              repaid_txid="")
+                rec.pop("repaid_from", None)
+                rec.update(fields)
+                _bump(rec)
+            elif fields:
+                want = fields.get("status")
+                cur = rec.get("status") or "requested"
+                if want is not None:
+                    a, b = self._rank(cur), self._rank(want)
+                    if cur in self.TAKE_TERMINAL or (
+                            a is not None and b is not None and b < a):
+                        fields.pop("status")
+                if any(rec.get(k) != v for k, v in fields.items()):
+                    _status_write(rec, fields)
+                    _bump(rec)
+            if coverage is not None:
+                rec["repay_scan"] = dict(coverage)
+            if checked_at is not None:
+                rec["repay_checked_at"] = checked_at
+            self._save()
+            return dict(rec)
 
     def list_btc_takes(self, offer_id=None, status=None):
         """The takes, as COPIES: a caller that annotates a view must not be

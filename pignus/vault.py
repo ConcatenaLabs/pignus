@@ -611,7 +611,7 @@ def _holdings(node):
 
 
 def select_funding(node, wants, exclude=(), prepare=True, prep_fee_asset=None,
-                   on_prepare=None):
+                   on_prepare=None, before_prepare=None):
     """Pick explicit wallet utxos covering `wants` ({asset: atoms}).
 
     Exact-size coins first (a prepared coin leaves no change), then largest
@@ -626,7 +626,11 @@ def select_funding(node, wants, exclude=(), prepare=True, prep_fee_asset=None,
     publishes a rate for, preferring the assets already being spent. Nothing
     falls back to a privileged asset: there isn't one. `on_prepare(asset,
     wants, txids)` is called when coins were prepared, so a caller can say which
-    asset paid for it.
+    asset paid for it. `before_prepare(asset, fee_atoms, wants)` is called
+    BEFORE anything is broadcast, with the fee asset and the fee the preparing
+    sends are priced at (the node's rate for a `fund` send, once per asset
+    prepared): a caller whose decision depends on what the whole operation
+    costs raises there, and nothing has been spent.
 
     Raises naming the asset that is short, because the node's own error for an
     unbalanced transaction does not.
@@ -664,6 +668,8 @@ def select_funding(node, wants, exclude=(), prepare=True, prep_fee_asset=None,
             F.fee_table(node), _holdings(node), "fund",
             prefer=[prep_fee_asset] + [a for a in want if a not in short])
         full = {a: want[a] for a in short}
+        if before_prepare is not None:
+            before_prepare(asset, int(_atoms_needed) * len(full), dict(full))
         # A preparing send selects from every spendable coin, so it can swallow
         # the explicit coins already counted for the OTHER assets and leave the
         # second pass short again. Locking them is what stops that -- and the

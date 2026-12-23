@@ -171,7 +171,8 @@ from pignus import compat                           # noqa: E402
 from pignus import oracle as O                      # noqa: E402
 from pignus import bonds as BONDS                   # noqa: E402
 from pignus import fees as F                        # noqa: E402
-from pignus.book import Book, OfferExists, TakeMoved  # noqa: E402
+from pignus.book import (                            # noqa: E402
+    Book, ClientCapReached, OfferExists, PRINCIPAL_OUT, TakeMoved)
 from pignus.node import Node, RpcError              # noqa: E402
 from pignus.ratelimit import RateLimiter            # noqa: E402
 from pignus.service_v2 import V2Service             # noqa: E402
@@ -241,6 +242,23 @@ BTC_FUNDING_MISS_SPAN = 60
 # for one sooner -- never run one, or wait for one.
 BTC_REPAY_SCAN_INTERVAL = 30
 BTC_REPAY_SCAN_MIN_GAP = 5
+# A repayment the lender has CLAIMED is in no UTXO set: the claim spent it, and
+# the only place it can be seen is the block that holds the claim. So the
+# scanner walks every block from the take's start, once, and keeps a watermark
+# per take -- the height below which it has looked, and that block's hash --
+# so each later pass walks only what is new. The watermark sits this many
+# blocks below the tip, so an ordinary reorg is walked again rather than
+# trusted; one deeper than this moves the hash at the watermark, and the take
+# is walked again from its start.
+BTC_REPAY_REORG_MARGIN = 20
+# Where a take's repayment search starts: this many blocks below the book's
+# own Sequentia tip when the take was opened. Nothing can repay a take before
+# it exists, and the margin covers a reorg that shortens the chain under it.
+BTC_REPAY_START_MARGIN = 10
+# For a take recorded before that height was kept: its creation time less
+# this, mapped to a height by the chain's median time. Two hours is the most a
+# block's own timestamp may run ahead of the clock.
+BTC_REPAY_START_SLACK = 2 * 3600
 # How many unfunded cross-chain takes (unsigned or signed without Bitcoin
 # funding observed) one client may hold at a time.
 MAX_BTC_UNFUNDED_PER_CLIENT = 4
@@ -368,6 +386,12 @@ GLOBAL_SCAN_LIMIT = RateLimiter(rate=40.0, burst=400)
 UNRENDERABLE = {}
 
 
+# What a record keeps for this book's own use and never serves: the keyed hash
+# of the client that opened a take, which is how the per-client cap survives a
+# restart.
+PRIVATE_FIELDS = frozenset(("client_tag",))
+
+
 def served_loan(rec):
     """A stored record with its loan's big amounts as decimal strings.
 
@@ -384,8 +408,9 @@ def served_loan(rec):
         return rec
     loan = rec.get("loan")
     if not isinstance(loan, dict):
-        return dict(rec)
+        return {k: v for k, v in rec.items() if k not in PRIVATE_FIELDS}
     fixed = dict(loan)
+    rec = {k: v for k, v in rec.items() if k not in PRIVATE_FIELDS}
     for k in BIG_LOAN_FIELDS:
         v = fixed.get(k)
         if isinstance(v, bool) or v is None or v == "":
@@ -721,18 +746,20 @@ class Service:
         # Which client registered which loan, so a flood of registrations that
         # never bury is charged to whoever made it. Swept as it is read.
         self._pending_by_client = {}
-        self._btc_takes_by_client = {}
         self._btc_funding_checked = {}
         # take_id -> (consecutive misses, when the first of them was)
         self._btc_funding_misses = {}
+        # take_id -> the lock one funding check of that take holds, so two
+        # requests checking one take take turns rather than both counting
+        # the same miss.
+        self._btc_funding_locks = {}
         # The repayment scanner: one at a time, woken early by a reader that
         # wants a fresher answer, and what it last found kept for every reader.
         self._repay_scan_lock = threading.Lock()
         self._repay_scan_wake = threading.Event()
         self._repay_scan = {"running_since": None, "started_at": None,
-                            "finished_at": None, "checked": 0, "failed": 0}
-        # take_id -> when the scan that last checked it successfully began
-        self._repay_checked = {}
+                            "finished_at": None, "checked": 0, "failed": 0,
+                            "incomplete": 0}
         # A vault address is a pure function of the terms, and deriving one is
         # script assembly plus an EC tweak. /v1/loans renders every loan on
         # every fetch, so the derivations are kept.
@@ -2138,6 +2165,17 @@ class Service:
             if loan_id not in ids:
                 ids.append(loan_id)
 
+    def _funding_lock(self, take_id):
+        with self._lock:
+            lk = self._btc_funding_locks.get(take_id)
+            if lk is None:
+                if len(self._btc_funding_locks) > 4096:
+                    for k in [k for k, v in self._btc_funding_locks.items()
+                              if not v.locked()]:
+                        del self._btc_funding_locks[k]
+                lk = self._btc_funding_locks[take_id] = threading.Lock()
+            return lk
+
     def check_btc_take_funded(self, take, force=False, now=None):
         """Check on the configured Bitcoin node whether a `signed` take's
         pre-vault outpoint has appeared in the mempool or UTXO set.
@@ -2149,14 +2187,26 @@ class Service:
         until the misses are confirmed (`BTC_FUNDING_MISSES` in a row over
         `BTC_FUNDING_MISS_SPAN` seconds), and every write is made only while
         the take is still `signed` -- never over one that went on to be
-        disbursed or live while this was looking."""
+        disbursed or live while this was looking.
+
+        One check of a take runs at a time: two requests checking it together
+        would each count a miss for what is one look at the node, and halve
+        the number of looks a take is given up after. The take is read afresh
+        once the check holds the take's lock, and each outpoint is asked about
+        ONCE, the answer judged as given."""
         if self.btc_node is None or not take or take.get("status") != "signed":
             return bool((take or {}).get("btc_funded"))
         tid = take["take_id"]
+        with self._funding_lock(tid):
+            return self._check_btc_take_funded(tid, take, force, now)
+
+    def _check_btc_take_funded(self, tid, take, force, now):
+        take = self.book.btc_take(tid) or take
+        if take.get("status") != "signed":
+            return bool(take.get("btc_funded"))
         now = time.time() if now is None else now
         if not force and now - self._btc_funding_checked.get(tid, 0) < 2.0:
-            cur = self.book.btc_take(tid) or take
-            return bool(cur.get("btc_funded"))
+            return bool(take.get("btc_funded"))
         self._btc_funding_checked[tid] = now
         if len(self._btc_funding_checked) > 4096:
             self._btc_funding_checked.clear()
@@ -2165,23 +2215,19 @@ class Service:
             loan = self.btc_take_loan(take)
             out = self.btc_node.gettxout(take["prevault_txid"],
                                          int(take["prevault_vout"]), True)
+            if out is not None:
+                funded, _ = BC.collateral_output_check(out, loan, min_conf=0)
+            elif take.get("vault_txid"):
+                vout_ = self.btc_node.gettxout(take["vault_txid"],
+                                               int(take.get("vault_vout", 0)),
+                                               True)
+                funded, _ = BC.collateral_output_check(
+                    vout_, loan, min_conf=0, prevault=False)
+            else:
+                funded = False
         except Exception:                               # noqa: BLE001
+            # Not an answer: no miss is counted for a node that did not say.
             return bool(take.get("btc_funded"))
-        funded = False
-        if out is not None:
-            ok, _ = BC.collateral_committed(self.btc_node, loan,
-                                            take["prevault_txid"],
-                                            int(take["prevault_vout"]),
-                                            min_conf=0)
-            funded = ok
-        elif take.get("vault_txid"):
-            try:
-                v_ok, _ = BC.collateral_committed(
-                    self.btc_node, loan, take["vault_txid"],
-                    int(take.get("vault_vout", 0)), min_conf=0, prevault=False)
-                funded = v_ok
-            except Exception:                           # noqa: BLE001
-                return bool(take.get("btc_funded"))
         now_i = int(now)
         if funded:
             self._btc_funding_misses.pop(tid, None)
@@ -2207,70 +2253,215 @@ class Service:
         for t in self.book.list_btc_takes(offer_id=offer_id, status="signed"):
             self.check_btc_take_funded(t, force=force)
 
+    @staticmethod
+    def btc_repay_watched(take):
+        """Whether the repayment scanner looks at this take: every take whose
+        principal went out, until its repayment is claimed AND the secret that
+        releases the borrower's collateral is recorded. A `repaid` take is
+        looked at again on every pass, because the block that repaid it can be
+        undone; a `claimed` one until its secret is buried and recorded."""
+        st = take.get("status")
+        if st not in PRINCIPAL_OUT or not take.get("payment_hash"):
+            return False
+        return st != "claimed" or not take.get("secret_t")
+
+    def btc_repay_start(self, take):
+        """The lowest Sequentia height a repayment of `take` could be in, or
+        None when this book cannot say.
+
+        Recorded when the take was opened, from this book's own node. A take
+        recorded before that was kept is given one from its creation time and
+        the chain's median time, and the scanner keeps it in the take's
+        coverage so it is worked out once."""
+        if take.get("repay_start_height") is not None:
+            return max(0, int(take["repay_start_height"]))
+        cov = take.get("repay_scan") or {}
+        if cov.get("from") is not None:
+            return max(0, int(cov["from"]))
+        created = int(take.get("created") or 0)
+        if not created or self.node is None:
+            return None
+        from pignus import btc_collateral as BC
+        try:
+            return max(0, BC.height_at_time(self.node,
+                                            created - BTC_REPAY_START_SLACK)
+                       - BTC_REPAY_START_MARGIN)
+        except Exception:                               # noqa: BLE001
+            return None
+
+    def _repay_floor(self, take, start):
+        """Where this pass's claim walk must start: just above the take's
+        watermark when the chain still holds the watermark's block, its start
+        otherwise. None when the start is unknown."""
+        if start is None:
+            return None
+        cov = take.get("repay_scan") or {}
+        through = cov.get("through")
+        if through is None or cov.get("from") is None \
+                or int(cov["from"]) > start or int(through) < start:
+            return start
+        try:
+            if self.node.getblockhash(int(through)) == cov.get("hash"):
+                return int(through) + 1
+        except Exception:                               # noqa: BLE001
+            pass
+        return start
+
+    def repay_reorg_margin(self):
+        """How far below the tip the watermark sits: BTC_REPAY_REORG_MARGIN,
+        but never more than half of what one pass may walk -- a margin as
+        wide as the pass would leave every pass short by the blocks that
+        arrived since the last, and no take would ever be looked at in
+        full."""
+        return min(BTC_REPAY_REORG_MARGIN,
+                   max(0, int(self.back_scan_cap) // 2))
+
+    def _repay_coverage(self, start, through):
+        """The watermark for a take whose blocks `start`..`through` have all
+        been walked: kept `repay_reorg_margin()` below the tip, so the next
+        pass walks the newest blocks again whatever happened to them."""
+        if start is None or through < start:
+            return {"from": start, "through": None, "hash": None}
+        return {"from": start, "through": int(through),
+                "hash": self.node.getblockhash(int(through))}
+
+    def check_btc_repayment(self, tid, block_cache=None):
+        """One take's repayment, looked at once: "checked", "failed" (an RPC
+        error, or a scan that could not complete), "incomplete" (nothing found
+        yet, but its blocks are not all walked), "moved" (the take changed
+        while it was being looked at; the next pass looks at it as it is now)
+        or "skipped".
+
+        What it finds is written only onto the take it looked at, compare-and-
+        set on the take's revision: a repayment a borrower reported while the
+        node was being asked is never cleared on the strength of a look that
+        began before it. `repay_checked_at` -- when the look began -- goes in
+        the same write, so the state a reader is handed and the freshness it
+        is handed with it are one."""
+        from pignus import btc_collateral as BC
+        take = self.book.btc_take(tid)
+        if take is None or not self.btc_repay_watched(take):
+            return "skipped"
+        rev = int(take.get("rev") or 0)
+        examined_at = time.time()
+        cap = max(1, int(self.back_scan_cap))
+        try:
+            loan = self.btc_take_loan(take)
+            start = self.btc_repay_start(take)
+            tip = int(self.node.getblockcount())
+            floor = self._repay_floor(take, start)
+            short = start is not None and tip - floor + 1 > cap
+            found, complete = None, False
+            try:
+                found = BC.repayment_on_chain(
+                    self.node, loan, repay_txid=take.get("repay_txid"),
+                    repay_vout=int(take.get("repay_vout", 0) or 0),
+                    since_height=floor, scan_depth=cap,
+                    block_cache=block_cache)
+                complete = True
+            except BC.RepaymentScanIncomplete:
+                if not short:
+                    raise
+            coverage = None
+            if found is None and short:
+                # Catching up: the blocks from the watermark are more than
+                # one pass may walk. Walk the oldest of them, move the
+                # watermark, and say the take is not yet looked at in full.
+                hi = min(floor + cap - 1, tip)
+                hit = BC.find_claim_in_blocks(self.node, loan.payment_hash,
+                                              floor, hi, block_cache)
+                if hit is not None:
+                    h, ctx, vin, secret = hit
+                    found = {"state": "claimed",
+                             "txid": str(vin.get("txid") or "").lower(),
+                             "vout": int(vin.get("vout", 0) or 0),
+                             "claim_txid": ctx["txid"],
+                             "secret_t": secret.hex(),
+                             "confirmations": tip - h + 1}
+                else:
+                    coverage = self._repay_coverage(
+                        start, min(hi, tip - self.repay_reorg_margin()))
+            elif complete:
+                coverage = self._repay_coverage(
+                    start, tip - self.repay_reorg_margin())
+        except Exception as e:                          # noqa: BLE001
+            # Said once per reason: a take that cannot be checked is looked
+            # at again every pass, and the same line every thirty seconds is
+            # one an operator learns to skip.
+            why = f"{type(e).__name__}: {e}"
+            said = self.__dict__.setdefault("_repay_errors", {})
+            if said.get(tid) != why:
+                said[tid] = why
+                print(f"pignusd: take {tid}: the repayment check failed: "
+                      f"{why}", file=sys.stderr)
+            return "failed"
+        if found is None and not complete:
+            got = self.book.apply_repay_scan(tid, rev, coverage=coverage)
+            return "incomplete" if got is not None else "moved"
+        fields, reorg = {}, False
+        if found is not None and found["state"] == "claimed":
+            fields = {"status": "claimed", "claim_txid": found["claim_txid"]}
+            if int(found.get("confirmations") or 0) >= 1 \
+                    and found.get("secret_t") and not take.get("secret_t"):
+                fields["secret_t"] = found["secret_t"]
+            rtx = found.get("txid") or take.get("repaid_txid") \
+                or take.get("repay_txid") or ""
+            if rtx:
+                fields["repaid_txid"] = rtx
+                if not take.get("repay_txid"):
+                    fields["repay_txid"] = rtx
+                    fields["repay_vout"] = int(found.get("vout", 0))
+        elif found is not None:
+            fields = {"repay_txid": found["txid"],
+                      "repay_vout": int(found["vout"]),
+                      "repaid_txid": found["txid"]}
+            if int(found.get("confirmations") or 0) >= 1:
+                fields["status"] = "repaid"
+        elif take.get("status") == "repaid":
+            # Looked at in full, and the repayment that made this take
+            # `repaid` is nowhere: not unspent, not claimed, not in the
+            # mempool. The block that held it was undone. Put the take back
+            # where it was, or a reorg would block its seizure for ever.
+            reorg = True
+        elif take.get("status") in ("disbursed", "live") \
+                and (take.get("repay_txid") or take.get("repaid_txid")):
+            # A zero-confirmation hint that left the mempool without
+            # confirming or being claimed must not block future updates.
+            fields = {"repay_txid": "", "repay_vout": 0, "repaid_txid": ""}
+        self.__dict__.get("_repay_errors", {}).pop(tid, None)
+        got = self.book.apply_repay_scan(tid, rev, fields, reorg=reorg,
+                                         checked_at=examined_at,
+                                         coverage=coverage)
+        if got is None:
+            return "moved"
+        if reorg:
+            print(f"pignusd: take {tid}: its repayment "
+                  f"{take.get('repay_txid') or take.get('repaid_txid')} is no "
+                  f"longer on Sequentia; back to {got.get('status')}",
+                  file=sys.stderr)
+        return "checked"
+
     def sync_btc_repayments(self, takes=None, started=None):
         """Watch active Tier B takes on Sequentia so an on-chain repayment or
         claim is recorded on the book even if a party omits its HTTP report.
 
-        Run by the repayment scanner, never by a request handler. Each take
-        checked without an error is stamped with `started`, the time this
-        pass began, so a reader can tell an answer that has looked since it
-        asked from one that has not. Returns (checked, failed)."""
+        Run by the repayment scanner, never by a request handler. Each take is
+        read afresh just before it is looked at, and what is found is written
+        back only onto that same take (see `check_btc_repayment`). Returns
+        (checked, failed, incomplete): a take that moved while it was looked
+        at is in none of them, and is looked at again next pass."""
         if self.node is None:
-            return 0, 0
-        from pignus import btc_collateral as BC
-        started = time.time() if started is None else started
-        checked = failed = 0
+            return 0, 0, 0
         rows = takes if takes is not None else self.book.list_btc_takes()
+        cache = {}
+        counts = {"checked": 0, "failed": 0, "incomplete": 0}
         for take in rows:
-            if take.get("status") not in ("disbursed", "live", "repaid"):
+            if not self.btc_repay_watched(take):
                 continue
-            if not take.get("payment_hash"):
-                continue
-            try:
-                loan = self.btc_take_loan(take)
-                found = BC.repayment_on_chain(
-                    self.node, loan, repay_txid=take.get("repay_txid"),
-                    repay_vout=int(take.get("repay_vout", 0) or 0),
-                    scan_depth=self.back_scan_cap)
-            except Exception:                           # noqa: BLE001
-                failed += 1
-                continue
-            tid = take["take_id"]
-            checked += 1
-            if found is not None:
-                if found["state"] == "claimed":
-                    fields = {"status": "claimed",
-                              "claim_txid": found["claim_txid"]}
-                    if int(found.get("confirmations") or 0) >= 1 \
-                            and found.get("secret_t") \
-                            and not take.get("secret_t"):
-                        fields["secret_t"] = found["secret_t"]
-                    rtx = found.get("txid") or take.get("repaid_txid") \
-                        or take.get("repay_txid") or ""
-                    if rtx:
-                        fields["repaid_txid"] = rtx
-                        if not take.get("repay_txid"):
-                            fields["repay_txid"] = rtx
-                            fields["repay_vout"] = int(found.get("vout", 0))
-                    self.book.update_btc_take(
-                        tid, **self.book.forward_only(tid, fields))
-                else:
-                    fields = {"repay_txid": found["txid"],
-                              "repay_vout": int(found["vout"]),
-                              "repaid_txid": found["txid"]}
-                    if int(found.get("confirmations") or 0) >= 1:
-                        fields["status"] = "repaid"
-                    self.book.update_btc_take(
-                        tid, **self.book.forward_only(tid, fields))
-            elif (take.get("repay_txid") or take.get("repaid_txid")) \
-                    and take.get("status") in ("disbursed", "live"):
-                # A zero-confirmation hint that left the mempool without
-                # confirming or being claimed must not block future updates.
-                self.book.update_btc_take(tid, repay_txid="", repay_vout=0,
-                                          repaid_txid="")
-            with self._lock:
-                self._repay_checked[tid] = started
-        return checked, failed
+            got = self.check_btc_repayment(take["take_id"], block_cache=cache)
+            if got in counts:
+                counts[got] += 1
+        return counts["checked"], counts["failed"], counts["incomplete"]
 
     def scan_btc_repayments(self, blocking=False):
         """One repayment pass over every active take, single-flight: a pass
@@ -2285,21 +2476,21 @@ class Service:
             started = time.time()
             with self._lock:
                 self._repay_scan["running_since"] = started
-            checked, failed = 0, 0
+            checked, failed, incomplete = 0, 0, 0
             try:
-                checked, failed = self.sync_btc_repayments(started=started)
+                with self.book.batch():
+                    checked, failed, incomplete = self.sync_btc_repayments(
+                        started=started)
             except Exception as e:                      # noqa: BLE001
                 failed += 1
                 print(f"pignusd: the repayment scan failed: "
                       f"{type(e).__name__}: {e}", file=sys.stderr)
-            live = {t["take_id"] for t in self.book.list_btc_takes()}
             with self._lock:
-                for tid in [t for t in self._repay_checked if t not in live]:
-                    del self._repay_checked[tid]
                 self._repay_scan = {"running_since": None,
                                     "started_at": started,
                                     "finished_at": time.time(),
-                                    "checked": checked, "failed": failed}
+                                    "checked": checked, "failed": failed,
+                                    "incomplete": incomplete}
         finally:
             self._repay_scan_lock.release()
         return True
@@ -2316,11 +2507,10 @@ class Service:
         if self.node is None:
             return None
         with self._lock:
-            return dict(self._repay_scan, interval=self.repay_scan_interval())
-
-    def repay_checked_at(self, take_id):
-        with self._lock:
-            return self._repay_checked.get(take_id)
+            return dict(self._repay_scan, enabled=True,
+                        interval=self.repay_scan_interval(),
+                        max_blocks_per_pass=int(self.back_scan_cap),
+                        reorg_margin=self.repay_reorg_margin())
 
     def repay_scan_interval(self):
         return min(BTC_REPAY_SCAN_INTERVAL, self.poll_interval)
@@ -2348,47 +2538,25 @@ class Service:
         self.sync_btc_funding()
         self.request_btc_repay_scan()
 
-    def pending_btc_takes(self, key):
-        """How many active unfunded cross-chain takes this client holds:
-        both unsigned handshake takes and signed takes whose pre-vault has not
-        yet appeared on Bitcoin."""
-        if key is None:
+    def pending_btc_takes(self, tag):
+        """How many active unfunded cross-chain takes the client tagged `tag`
+        holds: both unsigned handshake takes and signed takes whose pre-vault
+        has not yet appeared on Bitcoin. Counted from the book, where each
+        take records the client that opened it, so the count survives a
+        restart; the signed ones are checked on Bitcoin first, so a borrower
+        who has broadcast is not held to a funding this book has not yet
+        seen. The count that decides is made again in `put_btc_take`, under
+        the lock the insert takes."""
+        if tag is None:
             return 0
-        from pignus.book import _holds_lot, UNSIGNED
-        with self._lock:
-            ids = list(self._btc_takes_by_client.get(key) or [])
+        ids = self.book.client_unfunded_takes(
+            tag, BTC_TAKE_TTL, BTC_SIGNED_TAKE_TTL, BTC_UNFUNDED_SIGNED_TTL)
         for tid in ids:
             rec = self.book.btc_take(tid)
             if rec and rec.get("status") == "signed" and not rec.get("btc_funded"):
                 self.check_btc_take_funded(rec, force=True)
-        now = int(time.time())
-        with self._lock:
-            cur_ids = self._btc_takes_by_client.get(key) or []
-            still = []
-            for tid in cur_ids:
-                rec = self.book.btc_takes.get(tid)
-                if not rec:
-                    continue
-                st = rec.get("status", "requested")
-                unfunded = (st in UNSIGNED
-                            or (st == "signed" and not rec.get("btc_funded")))
-                if unfunded and _holds_lot(rec, now, BTC_TAKE_TTL,
-                                           BTC_SIGNED_TAKE_TTL,
-                                           BTC_UNFUNDED_SIGNED_TTL):
-                    still.append(tid)
-            if still:
-                self._btc_takes_by_client[key] = still
-            else:
-                self._btc_takes_by_client.pop(key, None)
-            return len(still)
-
-    def note_btc_take(self, key, take_id):
-        if key is None:
-            return
-        with self._lock:
-            ids = self._btc_takes_by_client.setdefault(key, [])
-            if take_id not in ids:
-                ids.append(take_id)
+        return len(self.book.client_unfunded_takes(
+            tag, BTC_TAKE_TTL, BTC_SIGNED_TAKE_TTL, BTC_UNFUNDED_SIGNED_TTL))
 
     # ------------------------------------------------------- BTC collateral
 
@@ -3689,9 +3857,13 @@ class Handler(BaseHTTPRequestHandler):
             if scan is not None:
                 # In THIS book's clock, both of them: a reader compares a
                 # take's `repay_checked_at` with the `now` of its own first
-                # request, and never with a clock of its own.
+                # request, and never with a clock of its own. The stamp is
+                # part of the take's own record, written in the same step as
+                # whatever the scan found, and the take was copied whole
+                # under the book's lock -- so a take's state and the time it
+                # was last checked are always one snapshot.
                 for t in out["takes"]:
-                    t["repay_checked_at"] = s.repay_checked_at(t["take_id"])
+                    t.setdefault("repay_checked_at", None)
                 out["now"] = asked_at
                 out["repayment_scan"] = scan
             return self._send(200, out)
@@ -3939,7 +4111,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"error": "no such BTC offer"})
                 if offer.get("status", "open") != "open":
                     return self._send(409, {"error": "that offer is closed"})
-                who = self._client_key()
+                who = s.book.client_tag(self._client_key())
                 waiting = s.pending_btc_takes(who)
                 if waiting >= MAX_BTC_UNFUNDED_PER_CLIENT:
                     return self._send(429, {
@@ -3975,10 +4147,21 @@ class Handler(BaseHTTPRequestHandler):
                                      prevault_vout=body["prevault_vout"]):
                     raise ValueError("that take_auth does not verify against "
                                      "the borrower's key over this take")
-                # The check above is a courtesy that answers early. This is the
-                # one that decides: the last lot, the funding outpoint and the
-                # commitment are all claimed under one lock, with the insert,
-                # so two borrowers arriving together cannot both win.
+                # Where a search for this take's repayment starts: nothing
+                # can repay it before it exists, and this is this book's own
+                # node saying how high the chain is now.
+                start_h = None
+                if s.node is not None:
+                    try:
+                        start_h = max(0, int(s.node.getblockcount())
+                                      - BTC_REPAY_START_MARGIN)
+                    except Exception:                   # noqa: BLE001
+                        start_h = None
+                # The checks above are a courtesy that answers early. This is
+                # the one that decides: the client's cap, the last lot, the
+                # funding outpoint and the commitment are all claimed under
+                # one lock, with the insert, so two requests arriving together
+                # cannot both win.
                 try:
                     rec = s.book.put_btc_take(
                         {"btc_offer_id": offer["btc_offer_id"],
@@ -3995,16 +4178,20 @@ class Handler(BaseHTTPRequestHandler):
                          "take_auth": take_auth,
                          "disbursement_spk": loan.disbursement_spk().hex(),
                          "status": "requested",
+                         "repay_start_height": start_h,
                          "warnings": problems},
                         lots_of=offer["btc_offer_id"], take_ttl=BTC_TAKE_TTL,
                         signed_ttl=BTC_SIGNED_TAKE_TTL,
-                        unfunded_signed_ttl=BTC_UNFUNDED_SIGNED_TTL)
+                        unfunded_signed_ttl=BTC_UNFUNDED_SIGNED_TTL,
+                        client_tag=who,
+                        client_cap=MAX_BTC_UNFUNDED_PER_CLIENT)
+                except ClientCapReached as e:
+                    return self._send(429, {"error": str(e)})
                 except ValueError as e:
                     if "lot" in str(e):
                         return self._send(409, {"error": str(e)})
                     raise
-                s.note_btc_take(who, rec["take_id"])
-                return self._send(200, rec)
+                return self._send(200, served_loan(rec))
             if path == "/v1/btc/hash":
                 # The lender draws this loan's secret and publishes its hash.
                 # One secret per loan: sharing one across an offer's takes would
@@ -4271,6 +4458,14 @@ class Handler(BaseHTTPRequestHandler):
                     if got["state"] == "claimed":
                         fields["status"] = "claimed"
                         fields["claim_txid"] = got["claim_txid"]
+                        # The secret that releases the borrower's collateral,
+                        # read off the chain and checked against the loan's
+                        # hash, recorded once its claim is in a block -- the
+                        # same rule the scanner keeps.
+                        if int(got.get("confirmations") or 0) >= 1 \
+                                and got.get("secret_t") \
+                                and not take.get("secret_t"):
+                            fields["secret_t"] = got["secret_t"]
                     elif int(got.get("confirmations") or 0) >= 1 \
                             and take.get("status") in ("disbursed", "live",
                                                        "repaid"):

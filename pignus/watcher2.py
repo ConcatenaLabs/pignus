@@ -31,6 +31,7 @@ import time
 
 from . import atoms as _atoms
 from . import vault2 as V2
+from .book import Unlocated
 
 # The offer's witness holds its terms first, each at its width, in the order
 # the program reads them; then the path's tag, then, on a take, the
@@ -399,7 +400,13 @@ class V2Watcher:
                     rec["updated"] = int(time.time())
                     self.book.put_v2("offers", oid, rec)
                 for o in opened:
-                    self.book.open_v2_loan(o)
+                    try:
+                        self.book.open_v2_loan(o)
+                    except Unlocated:
+                        # Its take was found in a block or the mempool a
+                        # moment ago and the book will not record a loan at a
+                        # place nobody saw; the next poll finds it again.
+                        continue
             for lid, rec in self.book.v2_items("loans"):
                 if self.reconcile_loan(chain, rec):
                     rec["updated"] = int(time.time())

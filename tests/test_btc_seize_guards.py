@@ -19,7 +19,21 @@ every way of fooling one of them is a way of taking repaid collateral.
      decided on an older status overwrites a newer one.
   4. Repayments are scanned on a thread of the book's own, one pass at a time;
      a listing serves what the last pass found and never runs one.
-  5. A book with no Sequentia node records no repayment on a report alone.
+  5. A book with no Sequentia node records no repayment on a report alone,
+     and an oracle with no Sequentia node of its own does not take such a
+     book's "live" as a repayment check.
+  6. A repayment scan that could not complete -- an aborted UTXO scan, a
+     mempool that could not be read, blocks not walked back to the loan's
+     start -- is never read as "no repayment", and records nothing.
+  7. What a scan finds is written only onto the take it looked at, with the
+     time it looked, in one record: a report that landed while it looked is
+     never erased, and a take's state is never served with another state's
+     freshness.
+  8. A repayment a reorg undoes puts the take back to live; a claim's secret
+     is recorded once the claim is buried, by the scanner or a report.
+  9. Funding checks of one take take turns; a client's unfunded takes are
+     capped under the insert's lock and the cap survives a restart; a lender
+     whose Bitcoin node cannot answer keeps every lot it signed held.
 """
 
 import importlib.machinery
@@ -235,8 +249,13 @@ def payout_cases(oracle_mod):
     check("and one with no borrower acceptance", "cannot be derived" in got,
           got[:160])
     o.node.paid = None
-    check("an unpaid loan under a genuine acceptance is clear",
-          outcome(BC.loan_to_dict(loan)) == "clear")
+    check("an unpaid loan under a genuine acceptance, searched back to its "
+          "start, is clear",
+          outcome(BC.loan_to_dict(loan), repay_from=o.node.tip - 10) == "clear")
+    got = outcome(BC.loan_to_dict(loan))
+    check("but with nothing saying where the loan started, finding nothing "
+          "is refused rather than read as unpaid",
+          "searched in full" in got, got[:160])
 
 
 # ------------------------------------------------------------ the take match
@@ -271,6 +290,7 @@ def match_cases(oracle_mod):
 
     o = oracle_mod.Oracle.__new__(oracle_mod.Oracle)
     o.book = "http://book.invalid"
+    o.node = None
     o.BOOK_SCAN_WAIT, o.BOOK_SCAN_POLL = 0.5, 0.02
     answers = []
     o._book_takes = lambda: answers.pop(0) if len(answers) > 1 else answers[0]
@@ -282,7 +302,9 @@ def match_cases(oracle_mod):
         except SystemExit as e:
             return str(e)
 
-    got = judge({"takes": takes})
+    watched = {"enabled": True, "started_at": 1.0, "finished_at": 2.0}
+    fresh_all = [dict(t, repay_checked_at=10.0) for t in takes]
+    got = judge({"takes": fresh_all, "now": 5.0, "repayment_scan": watched})
     check("a borrower's spoofed take beside the real one does not hold the "
           "seizure off", isinstance(got, dict) and got["take_id"] == "real",
           str(got)[:160])
@@ -293,7 +315,7 @@ def match_cases(oracle_mod):
     print("\n== the oracle acts only on a book that has looked since it asked ==")
     stale = dict(genuine, repay_checked_at=90.0)
     fresh = dict(genuine, repay_checked_at=101.0)
-    scan = {"started_at": 90.0, "finished_at": 91.0}
+    scan = {"enabled": True, "started_at": 90.0, "finished_at": 91.0}
     got = judge({"takes": [stale], "now": 100.0, "repayment_scan": scan},
                 {"takes": [stale], "now": 100.5, "repayment_scan": scan},
                 {"takes": [fresh], "now": 102.0, "repayment_scan": scan})
@@ -310,9 +332,27 @@ def match_cases(oracle_mod):
     got = judge({"takes": [stale], "now": 100.0, "repayment_scan": scan})
     check("a book that never gets round to the loan is refused, not believed",
           isinstance(got, str) and "has not checked" in got, str(got)[:160])
+    print("\n== a book that does not watch Sequentia is not a repayment check ==")
     got = judge({"takes": [genuine]})
-    check("a book that watches no Sequentia node is judged on its word alone",
+    check("an RPC-less book (no repayment_scan) is refused by default",
+          isinstance(got, str) and "does not watch Sequentia" in got,
+          str(got)[:160])
+    got = judge({"takes": [fresh], "now": 100.0,
+                 "repayment_scan": {"enabled": False}})
+    check("and so is one that says its scan is not enabled",
+          isinstance(got, str) and "does not watch Sequentia" in got,
+          str(got)[:160])
+    got = judge({"takes": [fresh], "now": 100.0,
+                 "repayment_scan": {"started_at": 90.0}})
+    check("and one that serves a scan view without saying it is enabled",
+          isinstance(got, str) and "does not watch Sequentia" in got,
+          str(got)[:160])
+    o.node = object()
+    got = judge({"takes": [genuine]})
+    check("an RPC-less book is taken for the take's status only beside this "
+          "oracle's own Sequentia rpc",
           isinstance(got, dict) and got["take_id"] == "real", str(got)[:160])
+    o.node = None
     signed = dict(genuine, status="signed")
     t0 = time.monotonic()
     got = judge({"takes": [signed], "now": 100.0, "repayment_scan": scan})
@@ -345,8 +385,10 @@ def funding_cases(pignusd):
         s = pignusd.Service.__new__(pignusd.Service)
         s.book = book
         s.btc_node = FakeBtc()
+        s._lock = threading.Lock()
         s._btc_funding_checked = {}
         s._btc_funding_misses = {}
+        s._btc_funding_locks = {}
         ln = p.loan()
         coin = {"value": ln.prevault_value() / 1e8,
                 "scriptPubKey": {"hex": ln.prevault_spk().hex()},
@@ -460,7 +502,7 @@ def scan_unit_cases(pignusd):
             if self.n <= self.busy:
                 raise RuntimeError("Scan already in progress, use action "
                                    "\"abort\" or \"status\"")
-            return {"height": 7, "unspents": []}
+            return {"success": True, "height": 7, "unspents": []}
 
     n = Busy(2)
     check("two busy answers, then the scan",
@@ -484,13 +526,14 @@ def scan_unit_cases(pignusd):
                      "finished_at": None, "checked": 0, "failed": 0}
     s._repay_checked = {}
     s.poll_interval = 3600
+    s.back_scan_cap = 200
     s.node = object()
     work = tempfile.mkdtemp(prefix="pignus-scan-")
     try:
         s.book = Book(os.path.join(work, "book.json"))
         runs = []
         s.sync_btc_repayments = lambda takes=None, started=None: (
-            runs.append(started) or (0, 0))
+            runs.append(started) or (0, 0, 0))
         s._repay_scan_lock.acquire()
         check("a pass already running is never joined by a second",
               s.scan_btc_repayments() is False and runs == [])
@@ -521,11 +564,14 @@ def _rpc_server(handler_fn):
             except Exception as e:                      # noqa: BLE001
                 res, err = None, {"code": -1, "message": str(e)}
             raw = json.dumps({"result": res, "error": err, "id": req.get("id")}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass            # a daemon stopped mid-call
 
     port = free_port()
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
@@ -710,6 +756,10 @@ def scanner_cases():
             return "%064x" % int(params[0])
         if m == "getblock":
             return {"hash": params[0], "height": state["tip"], "tx": []}
+        if m == "getblockheader":
+            h = int(params[0], 16)
+            return {"hash": params[0], "height": h,
+                    "mediantime": 1_700_000_000 + 60 * h}
         raise RuntimeError(f"method {m} not served here")
 
     try:
@@ -778,14 +828,955 @@ def scanner_cases():
         shutil.rmtree(work, ignore_errors=True)
 
 
+# ------------------------------------------- a Sequentia node with history
+
+class RpcErr(RuntimeError):
+    """What pignus.node.Node raises: a message and the node's error code."""
+
+    def __init__(self, code, message):
+        super().__init__(f"RPC error {code}: {message}")
+        self.code = code
+
+
+class ChainSeq:
+    """A Sequentia node with blocks, a mempool and a UTXO set, answering only
+    as a node with no transaction index would. `hash_of` can be changed to
+    model a reorg; `scan_answer` replaces scantxoutset's answer; `on_scan`
+    runs in the middle of a UTXO scan, which is where another writer lands."""
+
+    def __init__(self, tip=10_000):
+        self.tip = tip
+        self.blocks = {}            # height -> [tx]
+        self.utxos = {}             # (txid, vout) -> (txout dict, height | None)
+        self.mempool = {}           # txid -> tx
+        self.salt = {}              # height -> int, bumped to reorg a block
+        self.scan_answer = None
+        self.on_scan = None
+        self.rawtx_error = None
+        self.gettxout_error = None
+        self.calls = []
+
+    def _hash(self, h):
+        # A reorg at height h changes the hash of every block from h up.
+        fork = sum(v for k, v in self.salt.items() if k <= h)
+        return "%056x%08x" % (fork, h)
+
+    def getblockcount(self):
+        return self.tip
+
+    def getblockhash(self, h):
+        if not 0 <= int(h) <= self.tip:
+            raise RpcErr(-8, "Block height out of range")
+        return self._hash(int(h))
+
+    def getblock(self, bh, verbosity=2):
+        h = int(bh[-8:], 16)
+        self.calls.append(("getblock", h))
+        return {"hash": bh, "height": h, "tx": list(self.blocks.get(h, []))}
+
+    def getblockheader(self, bh, verbose=True):
+        h = int(bh[-8:], 16)
+        return {"hash": bh, "height": h, "mediantime": 1_700_000_000 + 60 * h,
+                "confirmations": self.tip - h + 1}
+
+    def getdescriptorinfo(self, d):
+        return {"descriptor": d}
+
+    def scantxoutset(self, action, descs):
+        self.calls.append(("scantxoutset",))
+        if self.on_scan:
+            hook, self.on_scan = self.on_scan, None
+            hook()
+        if self.scan_answer is not None:
+            return self.scan_answer
+        want = {d[4:d.index(")")] for d in descs}
+        out = []
+        for (txid, vout), (o, h) in self.utxos.items():
+            if h is not None and o["scriptPubKey"]["hex"] in want:
+                out.append({"txid": txid, "vout": vout, "amount": o["value"],
+                            "asset": o["asset"], "height": h})
+        return {"success": True, "height": self.tip, "unspents": out}
+
+    def getrawmempool(self):
+        return list(self.mempool)
+
+    def getrawtransaction(self, txid, verbose=True):
+        if self.rawtx_error is not None:
+            raise self.rawtx_error
+        if txid in self.mempool:
+            return self.mempool[txid]
+        raise RpcErr(-5, "No such mempool transaction")
+
+    def gettxout(self, txid, vout, mempool=True):
+        if self.gettxout_error is not None:
+            raise self.gettxout_error
+        hit = self.utxos.get((txid, int(vout)))
+        if hit is None:
+            return None
+        o, h = hit
+        return dict(o, confirmations=0 if h is None else self.tip - h + 1)
+
+
+def repay_out(loan, amount=None):
+    return {"value": (int(loan.debt) if amount is None else amount) / 1e8,
+            "asset": loan.debt_asset,
+            "scriptPubKey": {"hex": loan.repayment_spk().hex()}}
+
+
+def claim_tx(txid, repay_txid, secret):
+    return {"txid": txid, "vin": [{"txid": repay_txid, "vout": 0,
+                                   "txinwitness": [secret.hex(), "20" * 32]}],
+            "vout": []}
+
+
+def scan_service(pignusd, work, node, cap=100):
+    s = pignusd.Service.__new__(pignusd.Service)
+    s._lock = threading.Lock()
+    s.node = node
+    s.btc_node = None
+    s.back_scan_cap = cap
+    s.book = Book(os.path.join(work, "book.json"))
+    return s
+
+
+def seat(s, p, tid, status="live", **extra):
+    """One party's offer and a take of it, at `status`, in `s.book`."""
+    now = int(time.time())
+    s.book.btc_offers[p.oid] = {
+        "btc_offer_id": p.oid, "loan": dict(p.offer), "market": p.market,
+        "lots": p.lots, "offer_sig": p.offer_sig, "status": "open",
+        "created": now, "lots_taken": 0}
+    rec = {"take_id": tid, "btc_offer_id": p.oid, "status": status,
+           "loan": BC.loan_to_dict(p.loan()), "borrower_x": p.borrower_x,
+           "payment_hash": p.payment_hash, "take_auth": p.take_auth,
+           "prevault_txid": p.prevault[0], "prevault_vout": p.prevault[1],
+           "created": now, "updated": now, "rev": 1}
+    rec.update(extra)
+    s.book.btc_takes[tid] = rec
+    return tid
+
+
+# -------------------------------------------- what a scan may conclude
+
+def incomplete_scan_cases(pignusd):
+    print("\n== an incomplete scan is never a negative answer ==")
+
+    class Answer:
+        def __init__(self, res):
+            self.res = res
+
+        def scantxoutset(self, action, descs):
+            return self.res
+
+    for label, res in (("success: false", {"success": False}),
+                       ("an empty answer", {}),
+                       ("no answer at all", None),
+                       ("success without a list of unspents",
+                        {"success": True, "unspents": None}),
+                       ("success that is not exactly true",
+                        {"success": "yes", "unspents": []})):
+        try:
+            BC.scan_utxos(Answer(res), ["raw(00)"], wait=0)
+            check(f"scan_utxos refuses {label}", False, "returned")
+        except BC.RepaymentScanIncomplete:
+            check(f"scan_utxos refuses {label}", True)
+    got = BC.scan_utxos(Answer({"success": True, "unspents": [], "height": 3}),
+                        ["raw(00)"], wait=0)
+    check("and passes a complete one through", got["height"] == 3)
+
+    p = Party()
+    loan = p.loan()
+    node = ChainSeq()
+    node.scan_answer = {"success": False}
+    try:
+        BC.repayment_on_chain(node, loan, since_height=node.tip - 5)
+        check("repayment_on_chain does not read an aborted UTXO scan as no "
+              "repayment", False, "returned")
+    except BC.RepaymentScanIncomplete:
+        check("repayment_on_chain does not read an aborted UTXO scan as no "
+              "repayment", True)
+
+    node = ChainSeq()
+    node.mempool["ee" * 32] = {"txid": "ee" * 32, "vin": [], "vout": []}
+    node.mempool["ef" * 32] = None      # listed, then gone
+
+    real = node.getrawtransaction
+
+    def evicted(txid, verbose=True):
+        if txid == "ef" * 32:
+            raise RpcErr(-5, "No such mempool or blockchain transaction")
+        return real(txid, verbose)
+    node.getrawtransaction = evicted
+    check("a mempool transaction evicted between the listing and the lookup "
+          "(RPC -5) is skipped",
+          BC.repayment_on_chain(node, loan, since_height=node.tip - 5) is None)
+    for err in (RpcErr(-28, "Loading block index"),
+                ConnectionRefusedError("connection refused")):
+        node = ChainSeq()
+        node.mempool["ee" * 32] = {"txid": "ee" * 32, "vin": [], "vout": []}
+        node.rawtx_error = err
+        try:
+            BC.repayment_on_chain(node, loan, since_height=node.tip - 5)
+            check(f"a mempool lookup that fails with {type(err).__name__} "
+                  f"propagates", False, "returned None")
+        except type(err):
+            check(f"a mempool lookup that fails with {type(err).__name__} "
+                  f"propagates", True)
+
+    work = tempfile.mkdtemp(prefix="pignus-incomplete-")
+    try:
+        node = ChainSeq()
+        s = scan_service(pignusd, work, node)
+        tid = seat(s, p, "t1", repay_start_height=node.tip - 10,
+                   repay_txid="ab" * 32, repay_vout=0, repaid_txid="ab" * 32)
+        node.scan_answer = {"success": False}
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("pignusd counts an aborted UTXO scan as a failed check",
+              got == "failed", got)
+        check("and neither stamps the take checked nor clears its hint",
+              rec.get("repay_checked_at") is None
+              and rec.get("repay_txid") == "ab" * 32, json.dumps(rec)[:200])
+        node.scan_answer = None
+        node.mempool["cc" * 32] = None
+        node.rawtx_error = RpcErr(-28, "Verifying blocks")
+        got = s.check_btc_repayment(tid)
+        check("a mempool that cannot be read is a failed check too, the hint "
+              "kept", got == "failed"
+              and s.book.btc_take(tid).get("repay_txid") == "ab" * 32, got)
+        node.rawtx_error = None
+        node.mempool.clear()
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("a complete scan that finds nothing clears the hint and stamps",
+              got == "checked" and not rec.get("repay_txid")
+              and rec.get("repay_checked_at"), json.dumps(rec)[:200])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def snapshot_cases(pignusd):
+    print("\n== a take's state and its freshness are one snapshot, and a scan "
+          "never erases a newer report ==")
+    work = tempfile.mkdtemp(prefix="pignus-snapshot-")
+    try:
+        p = Party()
+        loan = p.loan()
+        node = ChainSeq()
+        s = scan_service(pignusd, work, node)
+        tid = seat(s, p, "t1", repay_start_height=node.tip - 10)
+
+        # A repayment reported (and verified) while the scanner is half-way
+        # through looking at the take as it was before.
+        def borrower_reports():
+            s.book.update_btc_take(tid, repay_txid="cd" * 32, repay_vout=0,
+                                   repaid_txid="cd" * 32)
+        node.on_scan = borrower_reports
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("a scan whose take moved under it writes nothing",
+              got == "moved" and rec.get("repay_txid") == "cd" * 32, got)
+        check("and stamps nothing: the reported repayment is not served with "
+              "the freshness of a look that never saw it",
+              rec.get("repay_checked_at") is None, json.dumps(rec)[:200])
+        listed = next(t for t in s.book.list_btc_takes() if t["take_id"] == tid)
+        check("the listing copies the take and its stamp together",
+              listed.get("repay_txid") == "cd" * 32
+              and listed.get("repay_checked_at") is None)
+
+        # A zero-confirmation hint X the scanner looks at -- and finds gone --
+        # while the borrower reports a newer one, Y.
+        s.book.update_btc_take(tid, repay_txid="ab" * 32, repaid_txid="ab" * 32)
+
+        def newer_report():
+            s.book.update_btc_take(tid, repay_txid="ef" * 32, repay_vout=1,
+                                   repaid_txid="ef" * 32)
+        node.on_scan = newer_report
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("a scan that found its hint gone does not clear the newer hint "
+              "the borrower reported during it",
+              got == "moved" and rec.get("repay_txid") == "ef" * 32
+              and rec.get("repay_vout") == 1, f"{got} {json.dumps(rec)[:200]}")
+
+        # The next pass sees the newer hint, finds it in the mempool, and
+        # stamps the take in the same write.
+        node.mempool["ef" * 32] = {"txid": "ef" * 32, "vin": [], "vout": [
+            dict(repay_out(loan), n=0), dict(repay_out(loan), n=1)]}
+        node.utxos[("ef" * 32, 1)] = (repay_out(loan), None)
+        t0 = time.time()
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("a look that is not raced records what it found and when it "
+              "looked, in one record", got == "checked"
+              and rec.get("repay_txid") == "ef" * 32
+              and (rec.get("repay_checked_at") or 0) >= t0,
+              json.dumps(rec)[:240])
+        q = Party()
+        tid2 = seat(s, q, "t2", repay_start_height=node.tip - 10)
+        rev = s.book.btc_take(tid2)["rev"]
+        node.on_scan = lambda: s.book.update_btc_take(tid2, note="lender")
+        got = s.check_btc_repayment(tid2)
+        rec = s.book.btc_take(tid2)
+        check("any write to the take during a scan moves its revision and "
+              "voids the scan's write, stamp included",
+              got == "moved" and rec["rev"] == rev + 1
+              and rec.get("repay_checked_at") is None
+              and not rec.get("repay_scan"), f"{got} {json.dumps(rec)[:200]}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def coverage_cases(pignusd, oracle_mod):
+    print("\n== absence is believed only over every block since the loan "
+          "began ==")
+    p = Party()
+    loan = p.loan()
+    node = ChainSeq(tip=10_000)
+    try:
+        BC.repayment_on_chain(node, loan)
+        check("with no start height, finding nothing is an incomplete scan",
+              False, "returned None")
+    except BC.RepaymentScanIncomplete:
+        check("with no start height, finding nothing is an incomplete scan",
+              True)
+    try:
+        BC.repayment_on_chain(node, loan, since_height=7_000, scan_depth=2000)
+        check("a start further back than the window is an incomplete scan",
+              False, "returned None")
+    except BC.RepaymentScanIncomplete as e:
+        check("a start further back than the window is an incomplete scan",
+              "7000" in str(e), str(e))
+    check("one inside the window is a complete one",
+          BC.repayment_on_chain(node, loan, since_height=9_000,
+                                scan_depth=2000) is None)
+    # A repayment claimed long ago: in no UTXO set, in a block outside the
+    # recent window.
+    node.blocks[9_300] = [claim_tx("c1" * 32, "r1" * 32, p.t)]
+    got = BC.repayment_on_chain(node, loan, since_height=9_000, scan_depth=2000)
+    check("a claim older than the recent blocks is found when the walk "
+          "reaches the loan's start", got and got["state"] == "claimed"
+          and got["claim_txid"] == "c1" * 32, str(got))
+    try:
+        BC.repayment_on_chain(node, loan, since_height=9_000, scan_depth=500)
+        check("and the same claim beyond a short window is never reported as "
+              "absent", False, "returned")
+    except BC.RepaymentScanIncomplete:
+        check("and the same claim beyond a short window is never reported as "
+              "absent", True)
+
+    work = tempfile.mkdtemp(prefix="pignus-coverage-")
+    try:
+        node = ChainSeq(tip=10_000)
+        s = scan_service(pignusd, work, node, cap=100)
+        tid = seat(s, p, "t1", repay_start_height=9_500)
+        node.blocks[9_640] = [claim_tx("c2" * 32, "r2" * 32, p.t)]
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        cov = rec.get("repay_scan") or {}
+        check("a take whose blocks are more than one pass's walk is not "
+              "stamped checked", got == "incomplete"
+              and rec.get("repay_checked_at") is None and rec["status"] == "live",
+              f"{got} {json.dumps(rec)[:200]}")
+        check("but its watermark moves: the oldest blocks are walked and kept",
+              cov.get("from") == 9_500 and cov.get("through") == 9_599
+              and cov.get("hash") == node.getblockhash(9_599), str(cov))
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("the next pass walks on from the watermark and finds the old "
+              "claim", got == "checked" and rec["status"] == "claimed"
+              and rec.get("claim_txid") == "c2" * 32
+              and rec.get("secret_t") == p.t.hex(), f"{got} {json.dumps(rec)[:240]}")
+
+        q = Party()
+        tid2 = seat(s, q, "t2", repay_start_height=9_950)
+        got = s.check_btc_repayment(tid2)
+        rec = s.book.btc_take(tid2)
+        cov = rec.get("repay_scan") or {}
+        margin = s.repay_reorg_margin()
+        check("a young take is looked at in full in one pass, its watermark "
+              "kept below the tip", got == "checked" and rec.get("repay_checked_at")
+              and cov.get("through") == node.tip - margin, f"{got} {cov}")
+        node.tip += 5
+        node.calls.clear()
+        s.check_btc_repayment(tid2)
+        walked = sorted(c[1] for c in node.calls if c[0] == "getblock")
+        check("and the next pass walks only from the watermark up",
+              walked and walked[0] == node.tip - 5 - margin + 1, str(walked[:3]))
+        node.salt[node.tip - 30] = 1        # a reorg deeper than the margin
+        node.calls.clear()
+        s.check_btc_repayment(tid2)
+        walked = sorted(c[1] for c in node.calls if c[0] == "getblock")
+        check("a reorg that moves the watermark's block walks again from the "
+              "take's start", walked and walked[0] == 9_950, str(walked[:3]))
+
+        r = Party()
+        tid3 = seat(s, r, "t3")
+        s.node = ChainSeq(tip=10_000)
+        s.node.getblockheader = None            # no way to date the take
+        got = s.check_btc_repayment(tid3)
+        check("a take nothing says the start of is a failed check, never a "
+              "clean one", got == "failed"
+              and s.book.btc_take(tid3).get("repay_checked_at") is None, got)
+        s.node = node
+        got = s.check_btc_repayment(tid3)
+        rec = s.book.btc_take(tid3)
+        check("an older take is given a start from its creation time and the "
+              "chain's median time, kept in its coverage",
+              got == "checked" and (rec.get("repay_scan") or {}).get("from") is not None,
+              f"{got} {rec.get('repay_scan')}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    print("\n== the oracle's own search reaches the loan's start, or refuses ==")
+    o = oracle_mod.Oracle.__new__(oracle_mod.Oracle)
+    o.node = ChainSeq(tip=10_000)
+    kw = dict(take_auth=p.take_auth, offer_lots=p.lots,
+              prevault_txid=p.prevault[0], prevault_vout=p.prevault[1])
+
+    def outcome(take=None, **k):
+        try:
+            o._repayment_absent_on_chain(BC.loan_to_dict(loan), take=take,
+                                         **{**kw, **k})
+            return "clear"
+        except SystemExit as e:
+            return str(e)
+
+    got = outcome(None)
+    check("no take and no --repay-from-height: refused, not judged on the "
+          "recent blocks", "searched in full" in got, got[:200])
+    check("--repay-from-height inside the window: clear",
+          outcome(None, repay_from=9_990) == "clear")
+    got = outcome({"repay_start_height": 5_000})
+    check("a take that began further back than the window: refused",
+          "searched in full" in got, got[:200])
+    covered = {"repay_start_height": 5_000,
+               "repay_scan": {"from": 5_000, "through": 9_950,
+                              "hash": o.node.getblockhash(9_950)}}
+    check("unless the book walked its blocks up to a watermark this node "
+          "agrees with", outcome(covered) == "clear")
+    o.node.salt[9_950] = 7
+    got = outcome(covered)
+    check("and a watermark whose block this node does not have is not "
+          "believed", "searched in full" in got, got[:200])
+    got = outcome(covered, repay_scan_depth=6_000)
+    check("a window deep enough to reach the start is searched in full",
+          got == "clear", got[:200])
+    o.node.blocks[6_000] = [claim_tx("c3" * 32, "r3" * 32, p.t)]
+    got = outcome(covered, repay_scan_depth=6_000)
+    check("and finds a repayment claimed long ago",
+          "already claimed" in got and "c3" * 32 in got, got[:200])
+
+
+def reorg_cases(pignusd):
+    print("\n== a repayment a reorg undoes does not block a seizure for ever ==")
+    work = tempfile.mkdtemp(prefix="pignus-reorg-")
+    try:
+        p = Party()
+        loan = p.loan()
+        node = ChainSeq(tip=10_000)
+        s = scan_service(pignusd, work, node)
+        tid = seat(s, p, "t1", repay_start_height=9_990)
+        node.utxos[("aa" * 32, 0)] = (repay_out(loan), node.tip)
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("one confirmation makes a take repaid, remembering it was live",
+              got == "checked" and rec["status"] == "repaid"
+              and rec.get("repaid_from") == "live", json.dumps(rec)[:200])
+        check("and a repaid take stays watched", s.btc_repay_watched(rec))
+        node.gettxout_error = RpcErr(-28, "Loading block index")
+        del node.utxos[("aa" * 32, 0)]
+        got = s.check_btc_repayment(tid)
+        check("a node that cannot answer does not undo a repayment",
+              got == "failed" and s.book.btc_take(tid)["status"] == "repaid", got)
+        node.gettxout_error = None
+        node.scan_answer = {"success": False}
+        got = s.check_btc_repayment(tid)
+        check("nor does an incomplete scan",
+              got == "failed" and s.book.btc_take(tid)["status"] == "repaid", got)
+        node.scan_answer = None
+        node.mempool["aa" * 32] = {"txid": "aa" * 32, "vin": [],
+                                   "vout": [dict(repay_out(loan), n=0)]}
+        node.utxos[("aa" * 32, 0)] = (repay_out(loan), None)
+        got = s.check_btc_repayment(tid)
+        check("a repayment back in the mempool keeps the take repaid",
+              s.book.btc_take(tid)["status"] == "repaid", got)
+        node.mempool.clear()
+        del node.utxos[("aa" * 32, 0)]
+        got = s.check_btc_repayment(tid)
+        rec = s.book.btc_take(tid)
+        check("a repayment gone from the chain AND the mempool puts the take "
+              "back to live, its repayment cleared",
+              got == "checked" and rec["status"] == "live"
+              and not rec.get("repay_txid") and not rec.get("repaid_txid")
+              and (rec.get("repay_reorged") or {}).get("txid") == "aa" * 32,
+              json.dumps(rec)[:240])
+        try:
+            s.book.update_btc_take(tid, status="repaid")
+            s.book.update_btc_take(tid, status="live")
+            check("a report still cannot move a take backwards", False)
+        except Exception as e:                          # noqa: BLE001
+            check("a report still cannot move a take backwards",
+                  "already repaid" in str(e), str(e))
+
+        q = Party()
+        tid2 = seat(s, q, "t2", status="claimed", claim_txid="c9" * 32,
+                    repay_start_height=9_990)
+        check("a claimed take with no secret yet is still watched",
+              s.btc_repay_watched(s.book.btc_take(tid2)))
+        node.mempool["c9" * 32] = claim_tx("c9" * 32, "r9" * 32, q.t)
+        s.check_btc_repayment(tid2)
+        check("a claim seen only in the mempool publishes no secret",
+              not s.book.btc_take(tid2).get("secret_t"))
+        del node.mempool["c9" * 32]
+        node.tip += 1
+        node.blocks[node.tip] = [claim_tx("c9" * 32, "r9" * 32, q.t)]
+        got = s.check_btc_repayment(tid2)
+        rec = s.book.btc_take(tid2)
+        check("once the claim is in a block the scanner records its secret",
+              got == "checked" and rec.get("secret_t") == q.t.hex()
+              and rec["status"] == "claimed", json.dumps(rec)[:200])
+        check("and a claimed take with its secret is no longer watched",
+              not s.btc_repay_watched(rec))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ----------------------------------------- one funding check of a take at once
+
+def funding_serial_cases(pignusd):
+    print("\n== funding checks of one take take turns, and read one answer ==")
+    work = tempfile.mkdtemp(prefix="pignus-fserial-")
+    try:
+        book = Book(os.path.join(work, "book.json"))
+        p = Party()
+        book.put_btc_offer({"btc_offer_id": p.oid, "loan": dict(p.offer),
+                            "market": p.market, "lots": 4, "status": "open"})
+        ln = p.loan()
+        coin = {"value": ln.prevault_value() / 1e8,
+                "scriptPubKey": {"hex": ln.prevault_spk().hex()},
+                "confirmations": 0}
+        t0 = 1_800_000_000
+        book.btc_takes["s"] = {
+            "take_id": "s", "btc_offer_id": p.oid, "status": "signed",
+            "created": t0 - 100, "signed_at": t0 - 100, "rev": 1,
+            "loan": BC.loan_to_dict(ln), "borrower_x": p.borrower_x,
+            "prevault_txid": "5a" * 32, "prevault_vout": 0, "btc_funded": True}
+
+        class Gated:
+            """gettxout answers "no such output" to the first caller, held
+            until released, and the coin to everyone after."""
+
+            def __init__(self):
+                self.calls = 0
+                self.inside = 0
+                self.most_inside = 0
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self.lock = threading.Lock()
+
+            def gettxout(self, txid, vout, mempool=True):
+                with self.lock:
+                    self.calls += 1
+                    n = self.calls
+                    self.inside += 1
+                    self.most_inside = max(self.most_inside, self.inside)
+                try:
+                    if n == 1:
+                        self.entered.set()
+                        self.release.wait(5)
+                        return None
+                    return dict(coin)
+                finally:
+                    with self.lock:
+                        self.inside -= 1
+
+        s = pignusd.Service.__new__(pignusd.Service)
+        s.book = book
+        s._lock = threading.Lock()
+        s._btc_funding_checked = {}
+        s._btc_funding_misses = {}
+        s._btc_funding_locks = {}
+        s.btc_node = Gated()
+        first = threading.Thread(target=lambda: s.check_btc_take_funded(
+            book.btc_take("s"), force=True, now=t0))
+        first.start()
+        s.btc_node.entered.wait(5)
+        second = threading.Thread(target=lambda: s.check_btc_take_funded(
+            book.btc_take("s"), force=True, now=t0 + 1))
+        second.start()
+        time.sleep(0.3)
+        check("a second check of the same take waits for the first rather "
+              "than asking the node beside it", s.btc_node.calls == 1)
+        s.btc_node.release.set()
+        first.join(5)
+        second.join(5)
+        check("never two lookups of one take at once",
+              s.btc_node.most_inside == 1 and s.btc_node.calls == 2,
+              f"inside={s.btc_node.most_inside} calls={s.btc_node.calls}")
+        check("and the later observation (the coin) is what stands: no miss "
+              "left counted against it", "s" not in s._btc_funding_misses
+              and book.btc_take("s")["btc_funded"] is True,
+              str(s._btc_funding_misses))
+
+        class Counting:
+            def __init__(self):
+                self.calls = 0
+
+            def gettxout(self, txid, vout, mempool=True):
+                self.calls += 1
+                return dict(coin)
+
+        s.btc_node = Counting()
+        s.check_btc_take_funded(book.btc_take("s"), force=True, now=t0 + 10)
+        check("a funded pre-vault is judged from ONE gettxout answer",
+              s.btc_node.calls == 1, str(s.btc_node.calls))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------ one client's unfunded takes
+
+def client_cap_cases(pignusd):
+    print("\n== one client's unfunded takes: counted under the insert's lock, "
+          "and kept across a restart ==")
+    work = tempfile.mkdtemp(prefix="pignus-cap-")
+    try:
+        path = os.path.join(work, "book.json")
+        book = Book(path)
+        p = Party(lots=50)
+        book.put_btc_offer({"btc_offer_id": p.oid, "loan": dict(p.offer),
+                            "market": p.market, "lots": 50, "status": "open"})
+        tag = book.client_tag("198.51.100.7")
+        other = book.client_tag("198.51.100.8")
+        import hashlib
+        check("a client is recorded by a keyed hash, not its address or a "
+              "plain hash of it", tag and "198.51.100.7" not in tag
+              and tag != hashlib.sha256(b"198.51.100.7").hexdigest()[:32]
+              and tag != other)
+        results = []
+
+        def one(i):
+            try:
+                book.put_btc_take({"btc_offer_id": p.oid, "status": "requested",
+                                   "prevault_txid": "%064x" % (0x1000 + i),
+                                   "prevault_vout": 0},
+                                  lots_of=p.oid, client_tag=tag, client_cap=4)
+                results.append("ok")
+            except Exception as e:                      # noqa: BLE001
+                results.append(type(e).__name__)
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("twelve takes arriving at once from one client: exactly the "
+              "cap of four is admitted", results.count("ok") == 4
+              and results.count("ClientCapReached") == 8, str(results))
+        book2 = Book(path)
+        check("a restarted book still counts them",
+              len(book2.client_unfunded_takes(book2.client_tag("198.51.100.7"))) == 4
+              and book2.client_tag("198.51.100.7") == tag)
+        try:
+            book2.put_btc_take({"btc_offer_id": p.oid, "status": "requested",
+                                "prevault_txid": "%064x" % 0x2000,
+                                "prevault_vout": 0},
+                               lots_of=p.oid, client_tag=tag, client_cap=4)
+            check("and refuses the fifth after the restart", False)
+        except Exception as e:                          # noqa: BLE001
+            check("and refuses the fifth after the restart",
+                  type(e).__name__ == "ClientCapReached", repr(e))
+        book2.put_btc_take({"btc_offer_id": p.oid, "status": "requested",
+                            "prevault_txid": "%064x" % 0x2001,
+                            "prevault_vout": 0},
+                           lots_of=p.oid, client_tag=other, client_cap=4)
+        check("another client is not charged for them",
+              len(book2.client_unfunded_takes(other)) == 1)
+        tid = book2.client_unfunded_takes(tag)[0]
+        book2.update_btc_take(tid, status="signed", btc_funded=True)
+        check("a take whose funding appeared stops counting",
+              len(book2.client_unfunded_takes(tag)) == 3)
+        served = pignusd.served_loan(book2.btc_take(tid))
+        check("and the client tag is never served", "client_tag" not in served
+              and "client_tag" not in pignusd.served_loan(
+                  dict(book2.btc_take(tid), loan=None)))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _take_body(offer_loan, oid, n):
+    bsec = A.new_secret()
+    bx = A.xonly_pubkey(bsec).hex()
+    hw = BC.sha256(os.urandom(32)).hex()
+    ptx = "%064x" % (0xabc000 + n)
+    ln0 = BC.loan_from_dict(dict(offer_loan, borrower_x=bx, h_w=hw,
+                                 borrower_prog="dd" * 20, borrower_ver=0))
+    return {"btc_offer_id": oid, "borrower_x": bx,
+            "borrower_seq_spk": "0014" + "dd" * 20,
+            "borrower_prog": "dd" * 20, "borrower_ver": 0, "h_w": hw,
+            "w_seq": 0, "prevault_txid": ptx, "prevault_vout": 0,
+            "prevault_value": str(ln0.prevault_value()),
+            "reclaim_dest": "0014" + "44" * 20, "reclaim_fee": 3000,
+            "take_auth": R.sign_take(bsec, btc_offer_id=oid, borrower_x=bx,
+                                     h_w=hw, borrower_prog="dd" * 20,
+                                     borrower_ver=0, prevault_txid=ptx,
+                                     prevault_vout=0)}
+
+
+def _http_from(method, url, body, client):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Content-Type": "application/json", "X-Forwarded-For": client})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
+
+
+def client_cap_http_cases():
+    print("\n== the per-client cap over HTTP, across a daemon restart ==")
+    work = tempfile.mkdtemp(prefix="pignus-caphttp-")
+    proc = None
+    try:
+        book_path = os.path.join(work, "book.json")
+        json.dump({"btc_offers": {}, "btc_takes": {}}, open(book_path, "w"))
+        proc, base = _start_pignusd(work, book_path, tag="cap1")
+        q = Party(lots=20)
+        code, off = _http("POST", base + "/v1/btc/offers", {
+            "loan": q.offer, "lots": q.lots, "market": q.market,
+            "offer_sig": q.offer_sig})
+        oid = off.get("btc_offer_id")
+        codes = [_http_from("POST", base + "/v1/btc/take",
+                            _take_body(off["loan"], oid, i), "203.0.113.9")[0]
+                 for i in range(4)]
+        check("one client opens four unfunded takes", codes == [200] * 4,
+              str(codes))
+        code, body = _http_from("POST", base + "/v1/btc/take",
+                                _take_body(off["loan"], oid, 10), "203.0.113.9")
+        check("and is refused a fifth", code == 429, f"{code} {body}")
+        _stop(proc)
+        proc, base = _start_pignusd(work, book_path, tag="cap2")
+        code, body = _http_from("POST", base + "/v1/btc/take",
+                                _take_body(off["loan"], oid, 11), "203.0.113.9")
+        check("and still refused after the daemon restarts", code == 429,
+              f"{code} {body}")
+        code, tk = _http_from("POST", base + "/v1/btc/take",
+                              _take_body(off["loan"], oid, 12), "203.0.113.10")
+        check("while another client is not", code == 200
+              and "client_tag" not in tk, f"{code} {json.dumps(tk)[:160]}")
+        _, listing = _http("GET", base + "/v1/btc/takes")
+        check("no listing serves who opened a take",
+              all("client_tag" not in t for t in listing.get("takes", [])))
+    finally:
+        if proc is not None:
+            _stop(proc)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------- the lender's responder
+
+def responder_cases(cli):
+    print("\n== the responder never frees a signed lot on a node that did not "
+          "answer ==")
+    p = Party()
+    loan = p.loan()
+    coin = {"value": loan.prevault_value() / 1e8,
+            "scriptPubKey": {"hex": loan.prevault_spk().hex()},
+            "confirmations": 1}
+
+    class Btc:
+        def __init__(self, answer=None, fail=None):
+            self.answer, self.fail = answer, fail
+
+        def gettxout(self, txid, vout, mempool=True):
+            if self.fail is not None:
+                raise self.fail
+            return self.answer
+
+    st, why = BC.collateral_state(Btc(fail=ConnectionRefusedError("down")),
+                                  loan, "aa" * 32, 0, min_conf=0)
+    check("collateral_state: a node that cannot be asked is unknown (None)",
+          st is None and "could not read" in why, why)
+    check("a node that answers 'no such output' is absent (False)",
+          BC.collateral_state(Btc(None), loan, "aa" * 32, 0, min_conf=0)[0] is False)
+    check("and the loan's own coin is committed (True)",
+          BC.collateral_state(Btc(coin), loan, "aa" * 32, 0, min_conf=0)[0] is True)
+    check("collateral_committed still only proceeds on yes",
+          BC.collateral_committed(Btc(fail=RuntimeError("x")), loan, "aa" * 32,
+                                  0)[0] is False)
+    have = {"prevault_txid": "aa" * 32, "prevault_vout": 0,
+            "loan": BC.loan_to_dict(loan), "vault_txid": "bb" * 32}
+    check("responder_funding_seen: RPC failure is None, not False",
+          cli.responder_funding_seen(Btc(fail=TimeoutError("t")), have, loan) is None)
+    check("no such output is False",
+          cli.responder_funding_seen(Btc(None), have, loan) is False)
+    check("the coin is True",
+          cli.responder_funding_seen(Btc(coin), have, loan) is True)
+    check("no node to ask is None",
+          cli.responder_funding_seen(None, have, loan) is None)
+
+    now = 1_800_000_000
+    signed = dict(have, signed_at=now - 2000)       # past the unfunded window
+    for st_, label in (("expired", "a relay's `expired`"),
+                       ("signed", "a signed take past its unfunded window")):
+        tk = {"status": st_, "signed_at": now - 2000}
+        held = cli.signed_lease_active(signed, tk, now, 0, lambda: None)
+        check(f"{label}, with this key's node unable to answer: the lot "
+              f"stays held", held is True)
+        freed = cli.signed_lease_active(signed, tk, now, 0, lambda: False)
+        check(f"{label}, with this key's node saying the funding is not "
+              f"there: the lot is freed", freed is False)
+        kept = cli.signed_lease_active(signed, tk, now, 0, lambda: True)
+        check(f"{label}, with the collateral on this key's node: held",
+              kept is True)
+    old = dict(have, signed_at=now - 7 * 3600)
+    check("a lease past its whole signed window ends whatever the node says",
+          cli.signed_lease_active(old, {"status": "signed"}, now, 0,
+                                  lambda: None) is False)
+
+    print("\n== the lender's diagnostics count a repaid take as money in "
+          "flight ==")
+    lsec = A.new_secret()
+    lx = A.xonly_pubkey(lsec).hex()
+    offer = offer_terms(lx)
+    good_id = R.offer_id(offer, "BTC/USDX", 1)
+    served = {"offers": [{"btc_offer_id": good_id, "loan": offer,
+                          "market": "BTC/USDX", "lots": 1, "status": "withdrawn",
+                          "offer_sig": "00" * 64}]}
+    for status in ("repaid", "disbursed", "live", "claimed"):
+        takes = {"takes": [{"take_id": "t", "btc_offer_id": good_id,
+                            "status": status,
+                            "loan": {"borrower_prog": "dd" * 20}}]}
+        saved = cli.book_get
+        cli.book_get = lambda book, path: (served if "offers" in path else takes)
+        try:
+            out = cli._disowned_offers(type("A", (), {"book": "http://b"})(), lx)
+        finally:
+            cli.book_get = saved
+        check(f"a withdrawn offer with a {status} take under it is still "
+              f"checked", good_id in out["bad_sig"], str(out))
+    check("the lifecycle sets are the book's own, named once",
+          cli.PRINCIPAL_OUT == frozenset(("disbursed", "live", "repaid", "claimed"))
+          and "repaid" in cli.TAKE_ACTIVE)
+
+
+# ------------------------------------------------ an RPC-less book, for real
+
+def rpcless_book_cases(oracle_mod):
+    print("\n== an oracle with no rpc refuses on an RPC-less book's word ==")
+    work = tempfile.mkdtemp(prefix="pignus-rpcless-")
+    proc = None
+    try:
+        p = Party()
+        book_path = os.path.join(work, "book.json")
+        _seed_book(book_path, [p])
+        proc, base = _start_pignusd(work, book_path, tag="rpcless")
+        o = oracle_mod.Oracle.__new__(oracle_mod.Oracle)
+        o.book = base
+        o.node = None
+        o.xonly = bytes.fromhex(p.offer["oracle_x"])
+        o.BOOK_SCAN_WAIT, o.BOOK_SCAN_POLL = 1.0, 0.05
+        try:
+            o._take_is_live(BC.loan_to_dict(p.loan()))
+            check("a live take on a book with no Sequentia node is refused "
+                  "without the oracle's own rpc", False, "accepted")
+        except SystemExit as e:
+            check("a live take on a book with no Sequentia node is refused "
+                  "without the oracle's own rpc",
+                  "does not watch Sequentia" in str(e), str(e)[:200])
+        o.node = object()
+        got = o._take_is_live(BC.loan_to_dict(p.loan()))
+        check("and judged on its status when the oracle checks Sequentia "
+              "itself", isinstance(got, dict) and got.get("take_id") == "take0000")
+    finally:
+        if proc is not None:
+            _stop(proc)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def repaid_report_secret_case():
+    print("\n== a borrower's repayment report records a buried claim's secret ==")
+    work = tempfile.mkdtemp(prefix="pignus-repaidsecret-")
+    proc = srv = None
+    p = Party()
+    state = {"tip": 100_000, "blocks": {}}
+
+    def rpc(m, params):
+        if m == "getblockcount":
+            return state["tip"]
+        if m == "getdescriptorinfo":
+            return {"descriptor": params[0]}
+        if m == "scantxoutset":
+            return {"success": True, "height": state["tip"], "unspents": []}
+        if m in ("getrawmempool", "listunspent"):
+            return []
+        if m == "gettxout":
+            return None
+        if m == "getblockhash":
+            return "%064x" % int(params[0])
+        if m == "getblock":
+            h = int(params[0], 16)
+            return {"hash": params[0], "height": h,
+                    "tx": list(state["blocks"].get(h, []))}
+        raise RuntimeError(f"method {m} not served here")
+
+    try:
+        srv, url = _rpc_server(rpc)
+        book_path = os.path.join(work, "book.json")
+        _seed_book(book_path, [p])
+        proc, base = _start_pignusd(work, book_path, rpc_url=url, tag="rs")
+        for _ in range(80):
+            _, body = _http("GET", base + "/v1/btc/takes")
+            if (body.get("repayment_scan") or {}).get("finished_at"):
+                break
+            time.sleep(0.1)
+        repay_txid = "ab" * 32
+        state["tip"] += 1
+        state["blocks"][state["tip"]] = [claim_tx("cd" * 32, repay_txid, p.t)]
+        code, body = _http("POST", base + "/v1/btc/repaid", {
+            "take_id": "take0000", "txid": repay_txid, "vout": 0,
+            "auth": R.sign_report(p.bsec, R.REPAID_TAG, "take0000",
+                                  txid=repay_txid, vout=0)})
+        _, tk = _http("GET", base + "/v1/btc/take/take0000")
+        check("a report of a repayment whose claim is buried records the "
+              "claim and the secret it published",
+              code == 200 and tk.get("status") == "claimed"
+              and tk.get("claim_txid") == "cd" * 32
+              and tk.get("secret_t") == p.t.hex(),
+              f"{code} {body} {json.dumps(tk)[:240]}")
+        check("and the listing it is served in carries its own record's "
+              "freshness, never another take's",
+              "repay_checked_at" in next(
+                  t for t in _http("GET", base + "/v1/btc/takes")[1]["takes"]
+                  if t["take_id"] == "take0000"))
+    finally:
+        if proc is not None:
+            _stop(proc)
+        if srv is not None:
+            srv.shutdown()
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     oracle_mod = load("pignus_oracle_guards", os.path.join(BIN, "pignus-oracle"))
     pignusd = load("pignusd_guards", os.path.join(BIN, "pignusd"))
+    cli = load("pignus_cli_guards", os.path.join(BIN, "pignus-cli"))
     payout_cases(oracle_mod)
     match_cases(oracle_mod)
     funding_cases(pignusd)
+    funding_serial_cases(pignusd)
     scan_unit_cases(pignusd)
+    incomplete_scan_cases(pignusd)
+    snapshot_cases(pignusd)
+    coverage_cases(pignusd, oracle_mod)
+    reorg_cases(pignusd)
+    client_cap_cases(pignusd)
+    responder_cases(cli)
     offline_book_cases()
+    rpcless_book_cases(oracle_mod)
+    client_cap_http_cases()
+    repaid_report_secret_case()
     scanner_cases()
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0

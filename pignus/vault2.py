@@ -596,10 +596,11 @@ def _genesis(node):
     return node.getblockhash(0)
 
 
-def _wallet_coins(node, wants, fee_asset):
+def _wallet_coins(node, wants, fee_asset, before_prepare=None):
     from .vault import select_funding
     return [Coin(o.txid, o.vout, o.amount, o.asset, node.gettxout(o.txid, o.vout, True)["scriptPubKey"]["hex"])
-            for o in select_funding(node, wants, prep_fee_asset=fee_asset)]
+            for o in select_funding(node, wants, prep_fee_asset=fee_asset,
+                                    before_prepare=before_prepare)]
 
 
 def _change(m, coins, need, change_spk):
@@ -734,13 +735,18 @@ def compose_top_up(node, terms, state, vcoin, amount, change_spk, feerate=None):
 
 
 def compose_liquidation(node, terms, state, vcoin, att, beacon, plan, taker_spk, change_spk,
-                        matured=False, feerate=None, fee_asset=None, fee_amount=None):
+                        matured=False, feerate=None, fee_asset=None, fee_amount=None,
+                        before_prepare=None):
     """Liquidate under `att` (a format-2 record: price, time, beacon,
     signature) with `beacon` = (Coin, recreate witness stack) at input 1.
     Outputs: 0 the successor (or, closing, the borrower's surplus, or the
     seizure when nothing is left), 1 the lender, 2 the beacon, the seizure,
     change, the fee. The lock time is the attestation's time, which the
-    chain's median time must have passed."""
+    chain's median time must have passed. `fee_amount` fixes the fee in
+    atoms of `fee_asset` (a caller that has already judged the liquidation
+    at a fee passes that fee, so the transaction pays exactly what was
+    judged); `before_prepare` is handed to the wallet's coin selection (see
+    `vault.select_funding`)."""
     m, _ = _tf()
     debt, last = state
     t = int(att["time"])
@@ -759,7 +765,7 @@ def compose_liquidation(node, terms, state, vcoin, att, beacon, plan, taker_spk,
         fee = fee_for(node, fa, "liquidate", feerate)
     need = {terms.debt_asset: r}
     need[fa] = need.get(fa, 0) + fee
-    wallet = _wallet_coins(node, need, fa)
+    wallet = _wallet_coins(node, need, fa, before_prepare=before_prepare)
     bcoin, bwit = beacon
     seized = vcoin.amount - kept
     closes = r >= debt
@@ -782,7 +788,8 @@ def compose_liquidation(node, terms, state, vcoin, att, beacon, plan, taker_spk,
 
 
 def compose_liquidation_threshold(node, terms, state, vcoin, record, beacons, plan, taker_spk, change_spk,
-                                  matured=False, feerate=None, fee_asset=None, fee_amount=None):
+                                  matured=False, feerate=None, fee_asset=None, fee_amount=None,
+                                  before_prepare=None):
     """Liquidate a threshold vault under `record`: {"price", "time", "slots"},
     slots three entries in the vault's key order, each None or {"signature",
     "beacon"}, at least THRESHOLD of them given. `beacons` holds, for each
@@ -814,7 +821,7 @@ def compose_liquidation_threshold(node, terms, state, vcoin, record, beacons, pl
         fee = fee_for(node, fa, "liquidate", feerate)
     need = {terms.debt_asset: r}
     need[fa] = need.get(fa, 0) + fee
-    wallet = _wallet_coins(node, need, fa)
+    wallet = _wallet_coins(node, need, fa, before_prepare=before_prepare)
     seized = vcoin.amount - kept
     closes = r >= debt
     if closes:

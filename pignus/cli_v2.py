@@ -184,11 +184,43 @@ def cmd_offer_fund(args, node):
     if not args.yes:
         raise V2.V2Error("not funded: pass --yes")
     txid = V2.fund_offer(node, offer, args.lots, fee_asset=debt_asset)
-    vout = [o["n"] for o in node.getrawtransaction(txid, True)["vout"]
-            if o.get("scriptPubKey", {}).get("hex") == spk][0]
-    rec = _book(args.book, "/v2/offers", {"offer": json.loads(offer.to_json()), "txid": txid, "vout": vout})
-    print(json.dumps({"offer_id": rec["offer_id"], "txid": txid, "vout": vout, "address": V2.address(node, spk),
-                      "offer": json.loads(offer.to_json())}))
+    register_offer(args.book, node, offer, txid, spk)
+
+
+def funding_receipt(offer, txid, vout, address, offer_id=None, error=None):
+    """Everything a lender needs to find, list or refund a funded offer again:
+    the terms (the refund is built from them), the coin, and the body that
+    lists it. Printed whether or not the book took the listing, because once
+    the funding is broadcast the principal is in the offer's script, and terms
+    that exist only in this process's memory are a refund nobody can build."""
+    terms = json.loads(offer.to_json())
+    out = {"offer_id": offer_id or offer.offer_id(), "txid": txid, "vout": vout,
+           "address": address, "offer": terms,
+           "register": {"offer": terms, "txid": txid, "vout": vout}}
+    if error is not None:
+        out["registered"] = False
+        out["error"] = error
+    return out
+
+
+def register_offer(book, node, offer, txid, spk):
+    """List a funded offer, and when the book refuses or cannot be reached,
+    still leave the lender holding the receipt (on stdout, as the success
+    path does) before failing."""
+    vout, address = None, None
+    try:
+        vout = [o["n"] for o in node.getrawtransaction(txid, True)["vout"]
+                if o.get("scriptPubKey", {}).get("hex") == spk][0]
+        address = V2.address(node, spk)
+        rec = _book(book, "/v2/offers", {"offer": json.loads(offer.to_json()), "txid": txid, "vout": vout})
+    except Exception as e:                          # noqa: BLE001
+        print(json.dumps(funding_receipt(offer, txid, vout, address, error=f"{type(e).__name__}: {e}")))
+        raise V2.V2Error(
+            f"the offer is FUNDED in {txid}" + (f":{vout}" if vout is not None else "")
+            + f" but the book did not list it ({e}). The receipt printed above holds its terms "
+              "and coin: POST its `register` body to the book's /v2/offers to list it, and keep it -- "
+              "those terms are what the coin's refund after the offer's expiry is built from") from None
+    print(json.dumps(funding_receipt(offer, txid, vout, address, offer_id=rec.get("offer_id"))))
 
 
 def cmd_offers(args, node):

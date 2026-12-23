@@ -925,10 +925,18 @@ class Oracle:
 
         A book that watches Sequentia checks its live takes for repayment on
         a scanner of its own and serves what the last pass found, stamping
-        each take with when that pass began (`repay_checked_at`) and each
-        answer with when it was given (`now`), both in the book's clock. A
-        live take not checked since the first answer is asked about again
-        until it has been, or refused when the book does not get to it."""
+        each take with when the look that produced its state began
+        (`repay_checked_at`, in the take's own record) and each answer with
+        when it was given (`now`), both in the book's clock. A live take not
+        checked since the first answer is asked about again until it has
+        been, or refused when the book does not get to it -- which is also
+        what a take whose scan could not complete looks like, since the book
+        stamps only a complete one.
+
+        A book that does NOT watch Sequentia (no `repayment_scan` with
+        `enabled: true`) has seen no repayment and can see none: its "live"
+        is a status nobody checked. Its word is taken only beside this
+        oracle's own `rpc`; without one the seizure is refused."""
         ref = None
         deadline = time.monotonic() + self.BOOK_SCAN_WAIT
         while True:
@@ -940,11 +948,25 @@ class Oracle:
                     f"loan under this oracle's key. A loan arranged by hand "
                     f"never passed a relay; pass --allow-unlisted if that is "
                     f"the case.")
-            watching = body.get("repayment_scan") is not None
+            scan = body.get("repayment_scan")
+            watching = isinstance(scan, dict) and scan.get("enabled") is True
+            if not watching and getattr(self, "node", None) is None:
+                raise SystemExit(
+                    f"REFUSED: the book at {self.book} does not watch Sequentia "
+                    f"for repayments (it serves no enabled `repayment_scan`), "
+                    f"and this oracle has no `rpc` of its own. Nobody has "
+                    f"looked for a repayment of this loan; its 'live' is a "
+                    f"status, not a check. Configure `rpc`, point at a book "
+                    f"that runs with a Sequentia node, or pass "
+                    f"--allow-unlisted for a loan checked by hand.")
             if watching and ref is None and body.get("now") is not None:
                 ref = float(body["now"])
+            if watching and ref is None:
+                raise SystemExit(
+                    f"REFUSED: the book at {self.book} says it watches "
+                    f"Sequentia but gave no `now` to judge its freshness by.")
             stale = [t for t in hit
-                     if watching and ref is not None
+                     if watching
                      and str(t.get("status", "")) == "live"
                      and float(t.get("repay_checked_at") or 0) < ref]
             if not stale:
@@ -976,9 +998,51 @@ class Oracle:
                     f"justified.")
         return hit[0]
 
+    # How many Sequentia blocks one seizure check may walk looking for a
+    # claimed repayment, and how far before a take's creation time its search
+    # starts when nothing better says where (a block's timestamp may run two
+    # hours ahead of the clock).
+    REPAY_SCAN_DEPTH = 2000
+    REPAY_START_SLACK = 2 * 3600
+
+    def _repay_floor(self, take, repay_from=None):
+        """(start, floor): the lowest Sequentia height a repayment of the
+        take's loan could be in, and the lowest this check has to walk.
+
+        The start is the operator's `--repay-from-height` when given, else
+        the height the book recorded when the take was opened, else the take's
+        creation time mapped to a height on THIS node. The floor is the start
+        -- or, when the book has walked the take's blocks itself and the
+        block at its watermark is the one this node has at that height, the
+        block above the watermark: everything below it is the chain the book
+        already looked at. (None, None) when nothing says where to start."""
+        tk = take or {}
+        start = None
+        if repay_from is not None:
+            start = max(0, int(repay_from))
+        elif tk.get("repay_start_height") is not None:
+            start = max(0, int(tk["repay_start_height"]))
+        elif (tk.get("repay_scan") or {}).get("from") is not None:
+            start = max(0, int(tk["repay_scan"]["from"]))
+        elif tk.get("created"):
+            from pignus import btc_collateral as _BC
+            start = _BC.height_at_time(
+                self.node, int(tk["created"]) - self.REPAY_START_SLACK)
+        if start is None:
+            return None, None
+        cov = tk.get("repay_scan") or {}
+        through = cov.get("through")
+        if (through is not None and cov.get("from") is not None
+                and int(cov["from"]) <= start <= int(through)
+                and cov.get("hash")
+                and self.node.getblockhash(int(through)) == cov["hash"]):
+            return start, int(through) + 1
+        return start, start
+
     def _repayment_absent_on_chain(self, loan, take=None, take_auth="",
                                    offer_lots=1, prevault_txid="",
-                                   prevault_vout=""):
+                                   prevault_vout="", repay_from=None,
+                                   repay_scan_depth=None):
         """Verify directly on the configured Sequentia node that `loan` has
         neither an unspent repayment output nor a claimed repayment revealing
         the payment preimage.
@@ -1003,10 +1067,28 @@ class Oracle:
                 f"checked for a repayment of it: {e}")
         repay_txid = (take or {}).get("repay_txid") or (take or {}).get("repaid_txid")
         repay_vout = int((take or {}).get("repay_vout", 0) or 0)
+        depth = int(repay_scan_depth or self.REPAY_SCAN_DEPTH)
         try:
+            try:
+                _start, floor = self._repay_floor(take, repay_from)
+            except Exception:                           # noqa: BLE001
+                # Where to start is only needed to rule a claim OUT; the
+                # search below still finds whatever it can, and says it could
+                # not finish.
+                floor = None
             found = _BC.repayment_on_chain(self.node, ln,
                                            repay_txid=repay_txid,
-                                           repay_vout=repay_vout)
+                                           repay_vout=repay_vout,
+                                           since_height=floor,
+                                           scan_depth=depth)
+        except _BC.RepaymentScanIncomplete as e:
+            raise SystemExit(
+                f"REFUSED: Sequentia could not be searched in full for a "
+                f"repayment of this loan: {e}. A claimed repayment is in no "
+                f"UTXO set, so absence is only believed over every block "
+                f"since the loan began. Pass --repay-from-height with the "
+                f"Sequentia height the loan started at (or one below it), "
+                f"and --repay-scan-depth large enough to reach it.")
         except Exception as e:                          # noqa: BLE001
             raise SystemExit(
                 f"REFUSED: the configured Sequentia node could not be checked "
@@ -1027,7 +1109,8 @@ class Oracle:
     def sign_seizure(self, sighash: bytes, market: str, strike: int,
                      loan=None, offer_sig="", offer_lots=1, loan_scale=None,
                      max_age=600, allow_stale=False, allow_unlisted=False,
-                     take_auth="", prevault_txid="", prevault_vout=""):
+                     take_auth="", prevault_txid="", prevault_vout="",
+                     repay_from=None, repay_scan_depth=None):
         """Co-sign a native-BTC seizure, and publish what justified it.
 
         Tier B has no covenant: the Bitcoin script asks only for the lender's
@@ -1094,7 +1177,8 @@ class Oracle:
                 self._repayment_absent_on_chain(
                     loan, take=matched_take, take_auth=take_auth,
                     offer_lots=offer_lots, prevault_txid=prevault_txid,
-                    prevault_vout=prevault_vout)
+                    prevault_vout=prevault_vout, repay_from=repay_from,
+                    repay_scan_depth=repay_scan_depth)
         att = self.latest.get(market) or self.log.latest(market)
         if att is None:
             raise SystemExit(f"this oracle has signed no price for {market}; "
@@ -1592,10 +1676,11 @@ def main():
                          "install, where no attestation log exists yet")
     ap.add_argument("--allow-unlisted", action="store_true",
                     help="with --sign-seize: co-sign without asking the "
-                         "configured book whether the loan is still open, and "
-                         "without either `rpc` or `book` to check a "
-                         "repayment against. A configured `rpc` is still "
-                         "asked")
+                         "configured book whether the loan is still open "
+                         "(so also against a book that does not watch "
+                         "Sequentia), and without either `rpc` or `book` to "
+                         "check a repayment against. A configured `rpc` is "
+                         "still asked")
     ap.add_argument("--keyfile",
                     help="with --sign-seize and a `signer` configuration: the "
                          "signer's key file, read for this command only")
@@ -1612,6 +1697,19 @@ def main():
     ap.add_argument("--allow-stale", action="store_true",
                     help="with --sign-seize: co-sign against a price older "
                          "than --max-age anyway")
+    ap.add_argument("--repay-from-height", type=int, metavar="H",
+                    help="with --sign-seize and `rpc`: the Sequentia height "
+                         "the loan started at, from which a claimed repayment "
+                         "is searched for. Without it, the height the book "
+                         "recorded for the take is used; with neither, a "
+                         "seizure nothing has been found against is refused "
+                         "rather than judged on a partial search")
+    ap.add_argument("--repay-scan-depth", type=int, metavar="N",
+                    help="with --sign-seize and `rpc`: the most Sequentia "
+                         "blocks the repayment search may walk (default "
+                         "2000). A loan whose start is further back than "
+                         "this, and whose blocks the book has not already "
+                         "walked, is refused")
     ap.add_argument("--book",
                     help="with --sign-seize: override the book URL checked "
                          "before co-signing a seizure")
@@ -1764,7 +1862,9 @@ def main():
                              allow_unlisted=args.allow_unlisted,
                              take_auth=str(req.get("take_auth") or ""),
                              prevault_txid=req.get("prevault_txid", ""),
-                             prevault_vout=req.get("prevault_vout", ""))
+                             prevault_vout=req.get("prevault_vout", ""),
+                             repay_from=args.repay_from_height,
+                             repay_scan_depth=args.repay_scan_depth)
         print(json.dumps(rec, indent=2))
         print(f"pignus-oracle: co-signed, and published in {o.seizures.path}",
               file=sys.stderr)

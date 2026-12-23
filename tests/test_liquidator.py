@@ -288,6 +288,7 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
 
     v2_economics_cases()
+    v2_composed_floor_cases()
 
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
@@ -539,6 +540,150 @@ def v2_economics_cases():
     finally:
         nsrv.shutdown()
         bsrv.shutdown()
+
+
+def v2_composed_floor_cases():
+    """The profit floor holds for the transaction actually built: composed at
+    the fee it was judged at, every wallet send that prepares an explicit coin
+    priced in BEFORE it is broadcast, and the finished transaction's own fee,
+    repayment and seizure checked against the floor before it is signed."""
+    from pignus import liquidator_v2 as L2
+    from pignus import vault as V
+    from pignus import vault2 as V2
+
+    print("\nversion 2 liquidation: the floor covers the transaction built")
+    m, _ = V2._tf()
+    gold, usdx = "aa" * 32, "bb" * 32
+    taker = "0014" + "22" * 20
+    t = V2.V2Terms(collateral_asset=gold, debt_asset=usdx, oracle_x="11" * 32,
+                   beacon_asset="cc" * 32, precision=8, liq_bp=12500, target_bp=15000,
+                   bonus_bp=10500, maturity=1_900_000_000, recover_after=1_902_592_000,
+                   lender_spk="0014" + "11" * 20, borrower_spk="5120" + "22" * 32,
+                   market="GOLD/USDX")
+    price = 55_000_000
+
+    class Node:
+        def __init__(self):
+            self.rates = {"gold": COIN, "usdx": COIN}
+            self.sent = 0
+            self.unspent = []
+
+        def dumpassetlabels(self):
+            return {"gold": gold, "usdx": usdx}
+
+        def getfeeexchangerates(self):
+            return dict(self.rates)
+
+        def getnetworkinfo(self):
+            return {"relayfee": 0.000001}
+
+        def listunspent(self, minconf=0):
+            return list(self.unspent)
+
+        def lockunspent(self, unlock, coins):
+            return True
+
+        def getnewaddress(self, *a):
+            return "addr"
+
+        def getaddressinfo(self, a):
+            return {"unconfidential": a}
+
+        def sendtoaddress(self, **kw):
+            self.sent += 1
+            return "%064x" % self.sent
+
+    node = Node()
+    plan = V2.liquidation_plan(t, 350 * COIN, 160 * COIN, price)
+    ok, fa, fa_atoms, fee_cost, profit, why = L2.liquidation_economics(
+        node, t, plan, price, min_profit=0, fee_asset=gold)
+    check("a cross-asset fee is judged, and the atoms it was judged at come back",
+          ok and fa == gold and fa_atoms > 0, why)
+
+    def spend_of(fee, seized=None, repaid=None, fee_asset=None):
+        tx = m.CTransaction()
+        tx.vout = [V2._out(m, 350 * COIN - plan["seized"], "5120" + "33" * 32, gold),
+                   V2._out(m, plan["repaid"] if repaid is None else repaid, t.lender_spk, usdx),
+                   V2._out(m, 1, "5120" + "44" * 32, "cc" * 32),
+                   V2._out(m, plan["seized"] if seized is None else seized, taker, gold),
+                   V2._fee(m, fee, fee_asset or gold)]
+        return type("S", (), {"tx": tx, "summary": {}})()
+
+    seen = {}
+
+    def compose(fee_asset=None, fee_amount=None, before_prepare=None):
+        seen.update(fee_asset=fee_asset, fee_amount=fee_amount)
+        fee = fee_amount if fee_amount is not None else V2.fee_for(node, fee_asset, "liquidate")
+        return spend_of(fee)
+
+    node.rates = {"gold": COIN // 4, "usdx": COIN}      # gold fees now cost 4x the atoms
+    check("(the rate moved: the same fee priced now is larger)",
+          V2.fee_for(node, gold, "liquidate") > fa_atoms)
+    s, why = L2._compose_checked(node, t, plan, price, 0, fa, fa_atoms,
+                                 bytes.fromhex(taker), compose)
+    check("composition is handed the fee the liquidation was judged at, not "
+          "one priced again", seen.get("fee_amount") == fa_atoms and s is not None,
+          f"{seen} {why}")
+    node.rates = {"gold": 4 * COIN, "usdx": COIN}       # each gold atom worth 4x the debt
+    ok2, _fa, _at, _fc, prof2, _w = L2.liquidation_economics(
+        Node(), t, plan, price, min_profit=0, fee_asset=gold, fee_amount=fa_atoms)
+    s, why = L2._compose_checked(node, t, plan, price, prof2, fa, fa_atoms,
+                                 bytes.fromhex(taker), compose)
+    check("a fee whose value moved past the floor since it was judged is "
+          "refused before signing", s is None and "unprofitable as composed" in why, why)
+    node.rates = {"gold": COIN, "usdx": COIN}
+
+    ok_c, prof_c, why_c = L2.composed_economics(node, t, spend_of(fa_atoms), plan, price,
+                                                taker, fa, fa_atoms, min_profit=profit)
+    check("the composed transaction at exactly the judged numbers clears the floor",
+          ok_c and prof_c == profit, why_c)
+    for label, sp in (("a different fee", spend_of(fa_atoms + 1)),
+                      ("a fee in another asset", spend_of(fa_atoms, fee_asset=usdx)),
+                      ("a smaller seizure", spend_of(fa_atoms, seized=plan["seized"] - 1)),
+                      ("a larger repayment", spend_of(fa_atoms, repaid=plan["repaid"] + 1))):
+        ok_x, _p, why_x = L2.composed_economics(node, t, sp, plan, price, taker, fa,
+                                                fa_atoms, min_profit=0)
+        check(f"a composed transaction with {label} than judged is refused",
+              not ok_x, why_x)
+    ok_e, _p, why_e = L2.composed_economics(node, t, spend_of(fa_atoms), plan, price,
+                                            taker, fa, fa_atoms, min_profit=profit,
+                                            extra_cost=1)
+    check("and coins prepared for it count against the floor",
+          not ok_e and "preparing coins" in why_e, why_e)
+
+    # The wallet holds only blinded coins, so funding means preparing explicit
+    # ones first -- two sends, each with a fee of its own.
+    node.unspent = [{"txid": "d1" * 32, "vout": 0, "spendable": True, "asset": usdx,
+                     "amount": 1_000, "amountblinder": "11" * 32},
+                    {"txid": "d2" * 32, "vout": 0, "spendable": True, "asset": gold,
+                     "amount": 1_000, "amountblinder": "11" * 32}]
+    need = {usdx: plan["repaid"], gold: fa_atoms}
+
+    def compose_funded(fee_asset=None, fee_amount=None, before_prepare=None):
+        V.select_funding(node, need, prep_fee_asset=fee_asset, before_prepare=before_prepare)
+        return spend_of(fee_amount)
+
+    node.sent = 0
+    try:
+        L2._compose_checked(node, t, plan, price, profit, fa, fa_atoms,
+                            bytes.fromhex(taker), compose_funded)
+        check("preparing coins that would take the profit under the floor is "
+              "refused", False, "composed")
+    except V2.V2Error as e:
+        check("preparing coins that would take the profit under the floor is "
+              "refused before anything is broadcast",
+              node.sent == 0 and "not preparing coins" in str(e), str(e))
+    spent = {"cost": 0}
+    guard = L2._prep_guard(node, t, plan, price, 0, fa, fa_atoms, spent)
+    guard(gold, 500, {usdx: 1})
+    guard(usdx, 300, {gold: 1})
+    check("a preparing fee the profit can carry is accepted and counted, in "
+          "the debt asset", spent["cost"] == 800, str(spent))
+    try:
+        guard(gold, 10 ** 15, {usdx: 1})
+        check("and one it cannot is not", False)
+    except V2.V2Error:
+        check("and one it cannot is not", spent["cost"] == 800)
 
 
 if __name__ == "__main__":

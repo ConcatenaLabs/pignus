@@ -699,6 +699,30 @@ def offer_fund_precheck_cases():
         check("healthy terms the book confirms are funded and listed",
               calls["fund"] == 1 and calls["book"][-1][0] == "/v2/offers"
               and "txid" in calls["book"][-1][1])
+
+        # The funding is broadcast and the book then refuses the listing (or is
+        # down): the lender still leaves with everything needed to list or
+        # refund the coin.
+        def refuse_listing(base, path, body=None):
+            calls["book"].append((path, body))
+            if body is not None and body.get("check"):
+                return {"ok": True, "price": 100_000_000}
+            raise V2.V2Error("the book says HTTP 409: this offer is already listed")
+        CV._book = refuse_listing
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                CV.cmd_offer_fund(args, Node())
+            check("a listing refused after the funding is reported as a failure", False)
+        except V2.V2Error as e:
+            receipt = json.loads(out.getvalue().strip().splitlines()[-1])
+            check("a listing refused after the funding is reported as a failure, naming the "
+                  "funding", "FUNDED" in str(e) and "ef" * 32 in str(e), str(e))
+            check("and leaves a receipt with the terms, the coin and the body that lists it",
+                  receipt.get("registered") is False and receipt.get("txid") == "ef" * 32
+                  and receipt.get("vout") == 0 and receipt["register"]["txid"] == "ef" * 32
+                  and receipt["offer"] == receipt["register"]["offer"]
+                  and "already listed" in receipt.get("error", ""), json.dumps(receipt)[:300])
     finally:
         CV._book, V2.fund_offer = saved
 
@@ -808,6 +832,58 @@ def service_sanity_cases(t):
             1_795_000_000).to_json(), "check": True})
         check("a check-only POST refuses an oracle the book does not quote too",
               code == 400 and "does not quote" in body.get("error", ""), json.dumps(body))
+        code, body = svc.post("/v2/offers", {"offer": good_off.to_json(), "check": True})
+        check("a check-only POST refuses terms whose offer id is already listed open, "
+              "which registration would refuse after the funding",
+              code == 409 and body.get("offer_id") == good_off.offer_id()
+              and "already listed open" in body.get("error", ""), json.dumps(body))
+        dup_tx = {"txid": "6b" * 32, "locktime": 0, "vin": [{"txid": "6c" * 32, "vout": 0}],
+                  "vout": [vout(0, good_off.script_pubkey(), ts.debt_asset, 100 * 10 ** 8)]}
+        node.mine([dup_tx])
+        code, body = svc.post("/v2/offers", {"offer": good_off.to_json(), "txid": dup_tx["txid"], "vout": 0})
+        check("(registration itself refuses that second coin)", code == 409, json.dumps(body))
+
+        # A coin whose transaction the node cannot place -- in no block, not in
+        # the mempool -- opens nothing.
+        from pignus import service_v2 as SV
+        from pignus.book import Unlocated
+        gone_off = V2.V2Offer(ts.with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8, 1_795_000_003)
+        gone_tx = {"txid": "6d" * 32, "locktime": 0, "vin": [{"txid": "6e" * 32, "vout": 0}],
+                   "vout": [vout(0, gone_off.script_pubkey(), ts.debt_asset, 100 * 10 ** 8)]}
+        node.mine([gone_tx])
+        saved_where = SV._where_coin
+        SV._where_coin = lambda node_, coin: ("gone",)
+        try:
+            n_offers = len(book.list_v2("offers", "all", None))
+            code, body = svc.post("/v2/offers", {"offer": gone_off.to_json(), "txid": gone_tx["txid"],
+                                                 "vout": 0})
+            check("POST /v2/offers defers an offer whose coin the node cannot place",
+                  code == 503 and "cannot place" in body.get("error", ""), json.dumps(body))
+            check("and records nothing, so the watcher never reads it as open",
+                  len(book.list_v2("offers", "all", None)) == n_offers
+                  and book.get_v2("offers", gone_off.offer_id()) is None)
+            last_g = 1_790_000_100
+            g_tx = {"txid": "6f" * 32, "locktime": last_g, "vin": [{"txid": "70" * 32, "vout": 0}],
+                    "vout": [vout(0, V2.vault_spk(ts, 100 * 10 ** 8, last_g), ts.collateral_asset,
+                                  150 * 10 ** 8)]}
+            node.mine([g_tx])
+            n_loans = len(book.list_v2("loans", "all", None))
+            code, body = svc.post("/v2/loans", {"terms": ts.to_json(), "txid": g_tx["txid"], "vout": 0,
+                                                "debt": 100 * 10 ** 8, "last_time": last_g})
+            check("POST /v2/loans defers a vault coin the node cannot place",
+                  code == 503 and len(book.list_v2("loans", "all", None)) == n_loans, json.dumps(body))
+        finally:
+            SV._where_coin = saved_where
+        code, body = svc.post("/v2/offers", {"offer": gone_off.to_json(), "txid": gone_tx["txid"], "vout": 0})
+        check("and lists it once the node places it", code == 200 and body.get("status") == "open",
+              json.dumps(body)[:200])
+        for where in ({"in": "gone"}, {}, None):
+            try:
+                book.put_offer_v2(gone_off, V2.Coin("71" * 32, 0, 100 * 10 ** 8, ts.debt_asset,
+                                                    gone_off.script_pubkey()), where)
+                check(f"the book refuses an offer at place {where}", False)
+            except Unlocated:
+                check(f"the book refuses an offer at place {where}", True)
 
         # POST /v2/loans rejects invalid terms, unknown oracle keys, and untracked
         # underwater bait vaults (such as 1-atom collateral with a large debt).

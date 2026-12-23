@@ -942,15 +942,28 @@ One offer, as above. 404 when there is none.
 that funds it. Refused (400) when the terms fail the builder's checks, an
 oracle they name is not one this book quotes, there is no unspent coin there, the coin
 does not pay the offer's script, or it holds less than one lot of the debt
-asset; 409 when the offer is listed already at another coin. The terms are
+asset; 409 when the offer is listed already at another coin; 503 when this
+book's node cannot place the coin's transaction in a block or in its mempool
+(reorganised away, replaced, or not yet relayed to it) -- nothing is recorded,
+because a listing at a place nobody saw would read as an open offer the chain
+does not show, and the request can simply be sent again. The terms are
 checked at the price this book holds for the offer's own oracle(s): one lot
 whose collateral is already under `LIQ_BP` is refused.
 
 `{"offer": {…}, "check": true}` runs the same checks of the terms -- the
-builder's, the price, the oracles -- and nothing that needs a coin, answering
+builder's, the price, the oracles -- and the one registration check that needs
+no coin: an offer whose id (its script) is already listed open here is
+refused with 409 and its `offer_id`, because funding it would lock principal
+in a coin registration then refuses. Otherwise it answers
 `{"ok": true, "offer_id": "…", "price": …}` (the price checked against, or
 null when this book holds none) or the same 400. `pignus-cli v2-offer-fund`
-asks it before it funds anything.
+asks it before it funds anything, and when the listing fails AFTER the
+funding is broadcast it still prints a receipt -- the terms, the coin, the
+address, and the `register` body to POST here -- with `"registered": false`,
+because those terms are what the coin's refund is built from.
+
+`POST /v2/loans` answers 503 for a vault coin it cannot place, for the same
+reason, and records nothing.
 
 ### `GET /v2/loans`
 
@@ -1102,6 +1115,10 @@ appeared on Bitcoin holds its lot for up to six hours while waiting for
 confirmations and disbursement: a borrower who asks and walks away must not
 hold a lender's offer shut. Each client is also capped at four concurrent
 unfunded takes across unsigned and unbroadcast signed takes (429 over that).
+The cap is counted and the new take recorded under one lock, so requests
+arriving together cannot pass it between them, and each take records the
+client that opened it -- as a keyed hash under a secret this book keeps, never
+the address, and never served -- so the count survives a restart.
 `disbursed`, `live`, `repaid` and `claimed` hold their lot for good, because
 money is in flight by then; `refunded`, `aborted` and `expired` release it.
 
@@ -1274,10 +1291,12 @@ is the one thing that pins the strike a seizure is judged against. The relay
 stores it on the take and serves it back.
 
 `200` returns the take with `status: "requested"`, its derived `prevault_spk`
-and `disbursement_spk`, and any `warnings` its deadlines raise. `404` no such
-offer. `409` the offer is closed, or every lot is spoken for. `400` anything the
-relay could not rebuild, including an outpoint another take already names.
-`429` this client is writing too fast.
+and `disbursement_spk`, `repay_start_height` (see `GET /v1/btc/takes`; null on
+a book with no Sequentia node), and any `warnings` its deadlines raise. `404`
+no such offer. `409` the offer is closed, or every lot is spoken for. `400`
+anything the relay could not rebuild, including an outpoint another take
+already names. `429` this client is writing too fast, or already holds four
+unfunded takes.
 
 ### `POST /v1/btc/hash`
 
@@ -1335,16 +1354,63 @@ operator retiring a key checks before they stop the instance: on this tier the
 oracle's signature IS the liquidation, so a live take still naming a retired key
 has lost its lender's only way to seize.
 
-A book with a Sequentia node checks every active take for a repayment nobody
-reported, on a thread of its own, one pass at a time, at most every few
-seconds. The listing never runs that check; it serves what the last pass
-found, and `?oracle_x=` asks for another pass soon. Beside the takes it then
-serves `now` (when this request was answered, in the book's clock),
-`repayment_scan` (`started_at`, `finished_at`, `running_since`, `checked`,
-`failed`, `interval`) and, on each take, `repay_checked_at`: when the pass that
-last checked it began. An oracle about to co-sign a seizure waits until the
-take's `repay_checked_at` is at or after the `now` of its first request, so
-the answer it acts on has looked since it asked.
+A book with a Sequentia node checks every take whose principal went out
+(`disbursed`, `live`, `repaid`, and `claimed` until the claim's secret is
+recorded) for a repayment nobody reported, on a thread of its own, one pass
+at a time, at most every few seconds. The listing never runs that check; it
+serves what the last pass found, and `?oracle_x=` asks for another pass soon.
+Beside the takes it then serves `now` (when this request was answered, in the
+book's clock) and `repayment_scan` (`enabled: true`, `started_at`,
+`finished_at`, `running_since`, `checked`, `failed`, `incomplete`,
+`interval`, `max_blocks_per_pass`, `reorg_margin`). A book with no Sequentia
+node serves neither, and nothing on its takes has been checked against the
+chain.
+
+Each take carries its own `repay_checked_at`: when the look that produced the
+take's current repayment state began. It is written into the take's record in
+the same step as whatever that look found, and only if the take is still
+exactly the one it looked at -- every write to a take bumps its `rev`, and a
+take written to while it was being looked at (a borrower's `/v1/btc/repaid`,
+say) keeps what the write put there and is looked at again on the next pass,
+never cleared on the strength of the older look. The listing copies each take
+whole under the book's lock, so a take's state and its `repay_checked_at` are
+always one snapshot. A look that could not complete stamps nothing: an RPC
+error, a UTXO scan that did not answer `success: true` with a list of
+unspents, a mempool transaction that could not be read for any reason but
+"no such transaction" (RPC -5), or blocks not yet walked back to the take's
+start.
+
+That last one is what makes a claimed repayment visible. A claim spends the
+repayment, so it is in no UTXO set; it is seen only in the block that holds
+it. Each take records `repay_start_height` -- this book's Sequentia tip less
+ten blocks when the take was opened; a take recorded before that was kept is
+given one from its `created` time less two hours, mapped to a height by the
+chain's median time -- and `repay_scan`, a watermark: `{"from", "through",
+"hash"}`, every block from `from` to `through` walked and the hash of block
+`through` when it was. Each pass walks from just above the watermark to the
+tip (from `from` when the chain no longer has that hash at that height, which
+is what a reorg below the watermark looks like), at most `back_scan_cap`
+blocks; the watermark is kept `reorg_margin` blocks below the tip (twenty, or
+half of `back_scan_cap` if that is less), so the newest blocks are walked
+again on every pass. A take with more unwalked blocks than one pass may walk
+has the oldest of them walked and its watermark moved, and is counted in
+`incomplete` rather than stamped, until it has caught up.
+
+A `repaid` take is looked at again on every pass. When the repayment that made
+it `repaid` is nowhere -- not unspent, not claimed in any walked block, not in
+the mempool, with every check complete -- a reorg has undone it: the take goes
+back to the status it was repaid from (`live` or `disbursed`), its
+`repay_txid`, `repay_vout` and `repaid_txid` are cleared, and
+`repay_reorged` records what was undone. A node that cannot be asked, or a
+scan that cannot complete, never does this. A claim's `secret_t`, read off the
+chain and checked against the loan's payment hash, is recorded once the claim
+has a confirmation.
+
+An oracle about to co-sign a seizure waits until the take's
+`repay_checked_at` is at or after the `now` of its first request, so the
+answer it acts on has looked since it asked; it refuses a book that does not
+serve `repayment_scan` with `enabled: true` unless it checks Sequentia with
+its own `rpc` (see the README's *Native BTC collateral*).
 
 ### `GET /v1/btc/take/{id}`
 
@@ -1420,8 +1486,9 @@ records `principal_claim_txid`; `/v1/btc/repaid` records `repay_txid`,
 `repay_vout` and `repaid_txid`). `/v1/btc/repaid` verifies that the named
 outpoint actually holds this loan's repayment on Sequentia (or has already been
 claimed with this loan's payment preimage), advancing a confirmed live loan to
-`status: "repaid"` (or `"claimed"`) and refusing an outpoint that does not carry
-the repayment with `400`. A recorded repayment stops an oracle co-signing a
+`status: "repaid"` (or `"claimed"`, recording the claim's `secret_t` once the
+claim has a confirmation) and refusing an outpoint that does not carry the
+repayment with `400`. A recorded repayment stops an oracle co-signing a
 seizure, so a book with no Sequentia node records none on a report alone: it
 answers `503`.
 

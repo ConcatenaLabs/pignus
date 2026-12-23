@@ -78,6 +78,10 @@ from pignus import __version__ as PIGNUS_VERSION  # noqa: E402
 from pignus import atoms, compat, oracle as O    # noqa: E402
 from pignus import atoms as _atoms, units      # noqa: E402
 from pignus.btc_collateral import MIN_UPGRADE_FEE, MIN_ANCHOR_DEPTH   # noqa: E402
+# A take's lifecycle, named once for every tool that reads one: the statuses
+# whose principal went out (money in flight until the repayment's secret is
+# out), and every status a take passes through before it can be over.
+from pignus.book import PRINCIPAL_OUT, TAKE_ACTIVE   # noqa: E402
 from pignus import locktime_open as _pkg_locktime_open   # noqa: E402
 from pignus.node import Node                    # noqa: E402
 from pignus.openamp import PledgeError          # noqa: E402
@@ -3547,7 +3551,7 @@ def _disowned_offers(args, lender_x, written_off=()):
     # before the format that lets its loan be rebuilt (no payout programs),
     # is not something a person can be asked for again.
     in_flight = {t.get("btc_offer_id") for t in takes
-                 if t.get("status") in ("disbursed", "live", "claimed")
+                 if t.get("status") in PRINCIPAL_OUT
                  and not t.get("secret_t")
                  and t.get("take_id") not in set(written_off)
                  and (t.get("loan") or {}).get("borrower_prog")}
@@ -4814,6 +4818,66 @@ def cmd_btc_offer_resign(args):
     return 0
 
 
+RESPONDER_UNFUNDED_SIGNED_TTL = 900
+RESPONDER_SIGNED_TTL = 6 * 3600
+
+
+def responder_funding_seen(btc_node, have, loan_obj):
+    """Whether THIS key's own Bitcoin node shows the pre-vault funded, in
+    three states: True (it holds this loan's collateral), False (the node
+    answered, and it does not), None (nothing to ask -- no node, no outpoint
+    on record, no loan to judge it against -- or the node did not answer).
+
+    The third is never the second. A node that timed out has said nothing
+    about the coin, and reading its silence as "no funding" is how a lot
+    this key signed a release against is handed to the next borrower."""
+    if btc_node is None or not have.get("prevault_txid") or loan_obj is None:
+        return None
+    from pignus.btc_collateral import collateral_state     # noqa: PLC0415
+    state, _why = collateral_state(btc_node, loan_obj, have["prevault_txid"],
+                                   int(have.get("prevault_vout", 0)),
+                                   min_conf=0)
+    return state
+
+
+def signed_lease_active(have, tk, now_ts, seq_now, funding_seen):
+    """Whether a take this key signed a release for still holds its lot.
+
+    The relay's word that a take is `expired` is a claim about Bitcoin --
+    "its funding never came" -- and the relay reaches that word from a node
+    of its own, which can miss an output for a moment. Believing it while
+    the collateral sits on chain would free a lot this key has already
+    signed away, and the next take of the offer would be signed too. So
+    `expired`, and a signed take past its unfunded window, are checked
+    against this key's own node (`funding_seen()`, see
+    `responder_funding_seen`), and only a node that ANSWERED "not there"
+    frees the lot: an unknown answer keeps it held, until the take's own
+    signed window or the principal's refund height ends it."""
+    if have.get("written_off"):
+        return False
+    st = str((tk or {}).get("status", ""))
+    if st in ("aborted", "refunded"):
+        return False
+    d_refund = int(((have.get("loan") or (tk or {}).get("loan") or {})
+                    .get("d_refund")) or 0)
+    if seq_now and d_refund and seq_now > d_refund:
+        return False
+    signed_at = int(have.get("signed_at") or (tk or {}).get("signed_at")
+                    or (tk or {}).get("created") or 0)
+    age = now_ts - signed_at if signed_at else 0
+    if age > RESPONDER_SIGNED_TTL:
+        return False
+    if st == "expired":
+        seen = funding_seen()
+        return True if seen is None else bool(seen)
+    if not signed_at or age <= RESPONDER_UNFUNDED_SIGNED_TTL:
+        return True
+    if (tk or {}).get("btc_funded"):
+        return True
+    seen = funding_seen()
+    return True if seen is None else bool(seen)
+
+
 def cmd_btc_respond(args):
     """LENDER responder: the lender's whole side of every open cross-chain loan.
 
@@ -5068,8 +5132,7 @@ def cmd_btc_respond(args):
             o = offers.get(tk.get("btc_offer_id")) or {}
             st = str(tk.get("status", ""))
             d_refund = int((tk.get("loan") or {}).get("d_refund") or 0)
-            if st not in ("requested", "reserved", "pending", "signed",
-                          "disbursed", "live", "repaid"):
+            if st not in TAKE_ACTIVE:
                 ended.add(take_id)
             elif st in ("requested", "reserved") and (
                     str(o.get("status", "open")) != "open"
@@ -5111,62 +5174,20 @@ def cmd_btc_respond(args):
                       file=sys.stderr)
         return out
 
-    RESPONDER_UNFUNDED_SIGNED_TTL = 900
-    RESPONDER_SIGNED_TTL = 6 * 3600
-
     def _own_funding_seen(have, tk, offer):
-        """Whether THIS key's own Bitcoin node shows the pre-vault funded:
-        True or False when it could be asked, None when it could not (no
-        node, no outpoint on record, or the node failed to answer)."""
-        if btc_node is None or not have.get("prevault_txid"):
-            return None
-        try:
-            loan_obj = (loan_for(offer, tk or have, have) if offer
-                        else loan_from_dict(have["loan"]))
-            ok, _ = collateral_committed(
-                btc_node, loan_obj, have["prevault_txid"],
-                int(have.get("prevault_vout", 0)), min_conf=0)
-            return bool(ok)
-        except Exception:                               # noqa: BLE001
-            return None
+        loan_obj = None
+        if have.get("prevault_txid"):
+            try:
+                loan_obj = (loan_for(offer, tk or have, have) if offer
+                            else loan_from_dict(have["loan"]))
+            except Exception:                           # noqa: BLE001
+                return None
+        return responder_funding_seen(btc_node, have, loan_obj)
 
     def _signed_lease_active(have, tk, offer, now_ts, seq_now):
-        """Whether a take this key signed a release for still holds its lot.
-
-        The relay's word that a take is `expired` is a claim about Bitcoin --
-        "its funding never came" -- and the relay reaches that word from a
-        node of its own, which can miss an output for a moment. Believing it
-        while the collateral sits on chain would free a lot this key has
-        already signed away, and the next take of the offer would be signed
-        too. So `expired` is checked against this key's own node first, and
-        a node that cannot answer keeps the lot held."""
-        if have.get("written_off"):
-            return False
-        st = str((tk or {}).get("status", ""))
-        if st in ("aborted", "refunded"):
-            return False
-        d_refund = int(((have.get("loan") or (tk or {}).get("loan") or {})
-                        .get("d_refund")) or 0)
-        if seq_now and d_refund and seq_now > d_refund:
-            return False
-        signed_at = int(have.get("signed_at") or (tk or {}).get("signed_at")
-                        or (tk or {}).get("created") or 0)
-        age = now_ts - signed_at if signed_at else 0
-        if age > RESPONDER_SIGNED_TTL:
-            return False
-        if st == "expired":
-            seen = _own_funding_seen(have, tk, offer)
-            if seen is not None:
-                return seen
-            # Nothing of our own to ask. A node that failed to answer is not
-            # evidence the funding is gone; with no node at all, the relay's
-            # word is the only one there is.
-            return btc_node is not None and bool(have.get("prevault_txid"))
-        if not signed_at or age <= RESPONDER_UNFUNDED_SIGNED_TTL:
-            return True
-        if (tk or {}).get("btc_funded"):
-            return True
-        return bool(_own_funding_seen(have, tk, offer))
+        return signed_lease_active(
+            have, tk, now_ts, seq_now,
+            lambda: _own_funding_seen(have, tk, offer))
 
     def lots_committed(offers, except_take=None, include_signed=True):
         """How many lots of each offer this responder has already committed,

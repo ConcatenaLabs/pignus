@@ -35,7 +35,7 @@ import time
 import urllib.request
 
 from . import vault2 as V2
-from .book import OfferExists
+from .book import OfferExists, Unlocated
 from .watcher2 import V2Watcher, _place, Chain
 from .sequentia_oracle import attestation as AF
 
@@ -47,10 +47,27 @@ def _canon(market):
 def _where_coin(node, coin):
     """Where a coin just read from the UTXO set is: from its depth, or -- when
     a block arrived or was undone between the two questions -- by the slower
-    searches, which always answer."""
+    searches, which always answer. The answer can be ("gone",): the coin was
+    there a moment ago and its transaction is now in no block and not in the
+    mempool. That is not a place, and `_located` refuses it."""
     chain = Chain(node)
     return (chain.place_of_coin(coin.txid, coin.vout)
             or chain.where({"txid": coin.txid, "vout": coin.vout}))
+
+
+def _located(node, coin):
+    """`_where_coin`, refusing a coin it cannot place. A registration
+    records where its coin is, and the watcher reads an offer whose coin
+    is somewhere as open; one recorded at a place nobody saw would be an
+    open offer, or a loan, the chain does not show exists. Only a block or
+    the mempool counts."""
+    w = _where_coin(node, coin)
+    if not w or w[0] not in ("block", "mempool"):
+        raise Unlocated("this node cannot place that coin's transaction in a "
+                        "block or in its mempool right now (it may have been "
+                        "reorganised away or replaced); nothing is recorded. "
+                        "Try again once it is mined or relayed")
+    return w
 
 
 class V2Service:
@@ -260,12 +277,24 @@ class V2Service:
                 return 400, {"error": "the offer names an oracle this book does not quote: " + ", ".join(
                     k[:16] + "…" for k in strangers)}
             if body.get("check"):
-                # The checks above and nothing else: what a lender runs BEFORE
-                # funding, so terms this book would refuse to list -- one lot
-                # already under LIQ_BP at the attested price, say -- are found
-                # out while the principal is still in their wallet rather than
-                # locked in an offer nobody can see until EXPIRY.
-                return 200, {"ok": True, "offer_id": offer.offer_id(),
+                # The checks above, and the one registration makes that does
+                # not need the coin: what a lender runs BEFORE funding, so
+                # terms this book would refuse to list -- one lot already
+                # under LIQ_BP at the attested price, say, or an offer whose
+                # id is already listed open -- are found out while the
+                # principal is still in their wallet rather than locked in an
+                # offer nobody can see until EXPIRY.
+                oid = offer.offer_id()
+                old = s.book.get_v2("offers", oid)
+                if old is not None and old.get("status") == "open":
+                    c = old.get("coin") or {}
+                    return 409, {"error": "this offer is already listed open at "
+                                          f"{c.get('txid')}:{c.get('vout')}; a second "
+                                          "funding of the same terms would not be "
+                                          "listed. Change a term (the expiry, the "
+                                          "lot) to fund another",
+                                 "offer_id": oid}
+                return 200, {"ok": True, "offer_id": oid,
                              "price": att["price"] if att else None}
             coin = V2.coin_at(s.node, body["txid"], int(body["vout"]))
             if coin is None:
@@ -275,9 +304,11 @@ class V2Service:
                                       "coin disagree"}
             if coin.asset != offer.terms.debt_asset or coin.amount < offer.lot:
                 return 400, {"error": "that coin holds less than one lot of the debt asset"}
-            w = _where_coin(s.node, coin)
             try:
+                w = _located(s.node, coin)
                 rec = s.book.put_offer_v2(offer, coin, _place(w))
+            except Unlocated as e:
+                return 503, {"error": str(e)}
             except OfferExists as e:
                 return 409, {"error": str(e)}
             return 200, self.offer_view(rec)
@@ -309,11 +340,15 @@ class V2Service:
                 att = self.attestation_for(terms)
                 if att and V2.seized_value_atoms(terms, coin.amount, att["price"]) < debt:
                     return 400, {"error": "that vault's collateral does not cover its debt at the current price"}
-            w = _where_coin(s.node, coin)
-            o = {"terms": terms.with_borrower("", terms.borrower_hash), "borrower_hash": terms.borrower_hash,
-                 "txid": coin.txid, "vout": coin.vout, "amount": coin.amount, "asset": coin.asset,
-                 "spk": coin.spk, "debt": debt, "last_time": last, "where": _place(w),
-                 "offer_id": body.get("offer_id")}
-            rec = s.book.open_v2_loan(o, terms.borrower_spk)
+            try:
+                w = _located(s.node, coin)
+                o = {"terms": terms.with_borrower("", terms.borrower_hash),
+                     "borrower_hash": terms.borrower_hash,
+                     "txid": coin.txid, "vout": coin.vout, "amount": coin.amount, "asset": coin.asset,
+                     "spk": coin.spk, "debt": debt, "last_time": last, "where": _place(w),
+                     "offer_id": body.get("offer_id")}
+                rec = s.book.open_v2_loan(o, terms.borrower_spk)
+            except Unlocated as e:
+                return 503, {"error": str(e)}
             return 200, self.loan_view(rec)
         return None

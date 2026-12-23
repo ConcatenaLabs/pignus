@@ -461,7 +461,7 @@ touches nothing.
 | `--loans FILE` | a JSON list of `{"terms": …, "txid": …, "vout": 0, "single_leaf": bool}` instead of a book |
 | `--taker-address` / `--taker-spk` | where seized collateral is paid |
 | `--fee-asset` / `--fee-amount` | the fee asset and atoms; by default the debt asset being spent, else anything held with a published rate |
-| `--min-profit ATOMS` | skip a seizure whose collateral, at the attested price, is worth less than this much more than the debt it pays AND the network fee it costs (default 0: never at a loss). The fee is priced with the same call the spend will use, so the two cannot drift |
+| `--min-profit ATOMS` | skip a seizure whose collateral, at the attested price, is worth less than this much more than the debt it pays AND the network fee it costs (default 0: never at a loss). The fee is priced with the same call the spend will use, so the two cannot drift. On a version 2 loan the transaction is composed at exactly the fee the decision was made at; any wallet send that prepares explicit coins for it is priced into the decision before it is broadcast; and the finished transaction's own fee, repayment and seizure are checked against the floor before it is signed |
 | `--max-attestation-age S` | ignore a price signed longer ago (default 600); the covenant cannot check recency, so the spender must |
 | `--allow-stale` | act on older prices anyway |
 | `--call-due` | also call loans past maturity, through DEFAULT |
@@ -764,6 +764,13 @@ the node's `wallet=` configuration so a restart reloads it -- and hold the debt
 asset for every lot on offer plus an asset with a published fee rate. The
 responder refuses to start when it cannot reach the wallet, and will not sign a
 release the wallet could not pay.
+
+A lot this key has signed a release for stays committed until this key's own
+Bitcoin node says the pre-vault is not there. A relay that calls the take
+`expired`, or a signed take past its unfunded window, frees the lot only on
+that answer: a node that cannot be asked -- timed out, restarting, not
+configured -- keeps the lot held until the take's six-hour signed window or
+the principal's refund height ends it.
 
 With `--sign-only` the responder signs releases and does nothing else, and
 needs no wallet. It still needs read-only RPC to both nodes, because it signs
@@ -1106,6 +1113,38 @@ a request without a verifiable acceptance is refused whenever `rpc` is
 configured. With neither `rpc` nor `book` the seizure is refused unless
 `--allow-unlisted` says the operator has checked the loan by hand;
 `--allow-unpinned-strike` vouches for the strike only and does not waive this.
+
+A book's `live` is a repayment check only when the book watches Sequentia: it
+must serve `repayment_scan` with `enabled: true`, and the take's own
+`repay_checked_at` must be at or after the moment the oracle first asked (it
+asks again for up to a minute, then refuses). A book with no Sequentia node
+has looked for nothing, so an oracle without `rpc` of its own refuses a
+seizure on its word alone; with `rpc` the book is used for the take's status
+and the oracle's node for the repayment. `--allow-unlisted` is the only
+waiver.
+
+A repayment the lender has already CLAIMED is in no UTXO set -- the claim
+spent it -- and is visible only in the block that holds the claim. So
+"nothing found" is believed only over every block since the loan began, and
+both sides keep to that. The book records each take's start
+(`repay_start_height`, its Sequentia tip less ten blocks when the take was
+opened) and walks each take's blocks from there once, keeping a watermark
+(`repay_scan`: the height walked to and that block's hash) so later passes
+walk only what is new; a take whose blocks are not all walked yet is not
+stamped checked. The oracle walks from just above the book's watermark when
+its own node has the same block at that height, and from the take's start
+otherwise, at most `--repay-scan-depth` blocks (2,000 by default); a start it
+cannot establish, or one further back than that, is a refusal, not a
+seizure. `--repay-from-height` names the start for a loan no book records.
+An incomplete UTXO scan, a mempool transaction that could not be read, or any
+other RPC failure is a refusal too.
+
+A take marked `repaid` after one confirmation is not marked for good: the
+book looks at it again on every pass, and when the repayment is no longer
+unspent, claimed or in the mempool -- every check complete -- a reorg has
+undone it, and the take goes back to `live` (`repay_reorged` records what was
+undone), so a seizure is not blocked for ever by a block that no longer
+exists. A node that cannot answer never does this.
 
 The request also carries the lender's signed offer and the borrower's
 acceptance of it, which pin the strike (*Native BTC collateral* above says
