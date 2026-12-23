@@ -203,6 +203,9 @@ def main():
     check("a program that did not run is refused", not V2.approval_ok(V2.approval(sp, {})))
 
     watcher_cases(t)
+    place_of_coin_cases(t)
+    service_sanity_cases(t)
+    offer_fund_precheck_cases()
 
     threshold_cases()
     bond_cases()
@@ -419,8 +422,11 @@ class FakeNode:
         for tx, b in self._all():
             if tx["txid"] == txid and vout < len(tx["vout"]):
                 o = tx["vout"][vout]
-                return {"value": o["value"], "asset": o["asset"], "scriptPubKey": o["scriptPubKey"],
-                        "confirmations": 0 if b is None else len(self.blocks) - b["height"]}
+                out = {"value": o["value"], "asset": o["asset"], "scriptPubKey": o["scriptPubKey"],
+                       "confirmations": 0 if b is None else len(self.blocks) - b["height"]}
+                if not getattr(self, "no_bestblock", False):
+                    out["bestblock"] = self.blocks[-1]["hash"]
+                return out
         return None
 
 
@@ -479,6 +485,458 @@ def watcher_cases(t):
         w.poll()
         rec = book.get_v2("loans", lid)
         check("and LIVE once it is mined", rec["state"] == "LIVE", rec["state"])
+
+        # A loan registered from the mempool that confirms and sits deeper than
+        # ten blocks before the next poll must transition to LIVE, never GHOST.
+        op_deep = {"txid": "1a" * 32, "locktime": last, "vin": [{"txid": "19" * 32, "vout": 0}],
+                   "vout": [vout(0, V2.vault_spk(t, debt, last), t.collateral_asset, 1_000_000)]}
+        node.mempool[op_deep["txid"]] = op_deep
+        lid_deep = book.open_v2_loan({
+            "terms": t.with_borrower("", t.borrower_hash), "borrower_hash": t.borrower_hash,
+            "txid": op_deep["txid"], "vout": 0, "amount": 1_000_000, "asset": t.collateral_asset,
+            "spk": op_deep["vout"][0]["scriptPubKey"]["hex"], "debt": debt, "last_time": last,
+            "where": {"in": "mempool", "height": None, "blockhash": None}}, t.borrower_spk)["loan_id"]
+        b_deep = node.mine([op_deep])
+        for _ in range(30):
+            node.mine([])
+        w.poll()
+        rec_deep = book.get_v2("loans", lid_deep)
+        check("a mempool-registered loan mined 30 blocks before a poll is LIVE, not GHOST",
+              rec_deep["state"] == "LIVE"
+              and rec_deep["line"][0]["where"] == {"height": b_deep["height"], "blockhash": b_deep["hash"],
+                                                   "in": "block"}
+              and rec_deep["opening"]["where"]["blockhash"] == b_deep["hash"],
+              json.dumps(rec_deep)[:300])
+
+        # A mempool-registered loan that confirms AND is partially repaid over a
+        # 30-block gap (so its opening output is already spent on an indexless
+        # node) is still located and followed forward to its LIVE successor.
+        op_gap = {"txid": "2a" * 32, "locktime": last, "vin": [{"txid": "29" * 32, "vout": 0}],
+                  "vout": [vout(0, V2.vault_spk(t, debt, last), t.collateral_asset, 1_000_000)]}
+        rep_gap = {"txid": "2b" * 32, "locktime": 0,
+                   "vin": [{"txid": op_gap["txid"], "vout": 0, "txinwitness": ["00"] * 4}],
+                   "vout": [vout(0, V2.vault_spk(t, debt - 500, last), t.collateral_asset, 1_000_000),
+                            vout(1, t.lender_spk, t.debt_asset, 500)]}
+        node.mempool[op_gap["txid"]] = op_gap
+        lid_gap = book.open_v2_loan({
+            "terms": t.with_borrower("", t.borrower_hash), "borrower_hash": t.borrower_hash,
+            "txid": op_gap["txid"], "vout": 0, "amount": 1_000_000, "asset": t.collateral_asset,
+            "spk": op_gap["vout"][0]["scriptPubKey"]["hex"], "debt": debt, "last_time": last,
+            "where": {"in": "mempool", "height": None, "blockhash": None}}, t.borrower_spk)["loan_id"]
+        node.mine([op_gap])
+        node.mine([rep_gap])
+        for _ in range(30):
+            node.mine([])
+        w.poll()
+        rec_gap = book.get_v2("loans", lid_gap)
+        check("a mempool-registered loan confirmed and repaid across a 30-block poll gap stays LIVE",
+              rec_gap["state"] == "LIVE" and rec_gap["debt"] == debt - 500
+              and [s["event"] for s in rec_gap["line"]] == ["open", "repay"],
+              json.dumps(rec_gap)[:300])
+
+        # A mempool-registered offer carries `opening`, confirms across a
+        # 30-block gap without ghosting, and still discovers takes afterwards.
+        offer = V2.V2Offer(t.with_borrower(), 2_000_000, 2_100_000, 1_000_000, 1_795_000_000)
+        ospk = offer.script_pubkey()
+        off_tx = {"txid": "3a" * 32, "locktime": 0, "vin": [{"txid": "39" * 32, "vout": 0}],
+                  "vout": [vout(0, ospk, t.debt_asset, 4_000_000)]}
+        node.mempool[off_tx["txid"]] = off_tx
+        off_rec = book.put_offer_v2(offer, V2.Coin(off_tx["txid"], 0, 4_000_000, t.debt_asset, ospk),
+                                    {"in": "mempool", "height": None, "blockhash": None})
+        oid = off_rec["offer_id"]
+        check("put_offer_v2 records the offer's opening step",
+              "opening" in off_rec and off_rec["opening"]["txid"] == off_tx["txid"])
+        node.mine([off_tx])
+        for _ in range(30):
+            node.mine([])
+        w.poll()
+        got_off = book.get_v2("offers", oid)
+        check("a mempool-registered offer mined 30 blocks before a poll stays open and confirmed",
+              got_off["status"] == "open" and got_off["coin"]["confirmed"] is True,
+              json.dumps(got_off)[:300])
+        bh = V2.script_hash(t.borrower_spk)
+        tlock = 1_790_000_200
+        bits = "0" * W2.BORROWER_BIT + bin(int(bh, 16))[2:].zfill(256) + "0" * 63
+        twit = int(bits, 2).to_bytes(len(bits) // 8, "big").hex()
+        vspk = V2.vault_spk(offer.terms.with_borrower(hash_hex=bh), offer.debt, tlock)
+        take_tx = {"txid": "3b" * 32, "locktime": tlock,
+                   "vin": [{"txid": off_tx["txid"], "vout": 0, "txinwitness": [twit, "00", "00", "00"]}],
+                   "vout": [vout(0, vspk, t.collateral_asset, 1_000_000),
+                            vout(1, ospk, t.debt_asset, 2_000_000)]}
+        node.mine([take_tx])
+        w.poll()
+        got_off = book.get_v2("offers", oid)
+        check("and a take of that deep-confirmed offer opens a tracked LIVE loan",
+              got_off["taken"] == 1 and got_off["status"] == "open"
+              and any(r["txid"] == take_tx["txid"] and r["state"] == "LIVE"
+                      for r in book.list_v2("loans")),
+              json.dumps(got_off)[:300])
+
+        # An offer temporarily evicted from the mempool (`ghost`) recovers when
+        # its opening transaction confirms more than 30 blocks before the poll.
+        offer2 = V2.V2Offer(t.with_borrower(), 2_000_000, 2_100_000, 1_000_000, 1_795_000_001)
+        ospk2 = offer2.script_pubkey()
+        off_tx2 = {"txid": "4a" * 32, "locktime": 0, "vin": [{"txid": "49" * 32, "vout": 0}],
+                   "vout": [vout(0, ospk2, t.debt_asset, 2_000_000)]}
+        node.mempool[off_tx2["txid"]] = off_tx2
+        oid2 = book.put_offer_v2(offer2, V2.Coin(off_tx2["txid"], 0, 2_000_000, t.debt_asset, ospk2),
+                                 {"in": "mempool", "height": None, "blockhash": None})["offer_id"]
+        node.mempool.pop(off_tx2["txid"], None)
+        w.poll()
+        check("an offer evicted from the mempool becomes ghost",
+              book.get_v2("offers", oid2)["status"] == "ghost")
+        node.mine([off_tx2])
+        for _ in range(30):
+            node.mine([])
+        w.poll()
+        got_off2 = book.get_v2("offers", oid2)
+        check("and recovers from ghost to open when mined 30 blocks before a poll",
+              got_off2["status"] == "open" and got_off2["coin"]["confirmed"] is True,
+              json.dumps(got_off2)[:300])
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def place_of_coin_cases(t):
+    """A coin's block, from the depth `gettxout` gives, counted from the block
+    `gettxout` answered at -- not from the tip the poll started with."""
+    node = FakeNode()
+    node.mine([])
+    tx = {"txid": "6a" * 32, "locktime": 0, "vin": [{"txid": "69" * 32, "vout": 0}],
+          "vout": [vout(0, V2.vault_spk(t, 1_600_000, 1_790_000_100), t.collateral_asset, 1_000_000)]}
+    b = node.mine([tx])
+    for _ in range(3):
+        node.mine([])
+    chain = W2.Chain(node)              # the poll begins here...
+    for _ in range(5):
+        node.mine([])                   # ...and five blocks arrive during it
+    want = ("block", b["height"], b["hash"])
+    got = chain.place_of_coin(tx["txid"], 0)
+    check("a coin's block is counted from gettxout's own bestblock, not the poll's stale tip",
+          got == want, f"{got} != {want}")
+    check("and so is the step `where` reads it into",
+          chain.where({"txid": tx["txid"], "vout": 0}) == want)
+    node.no_bestblock = True
+    got = chain.place_of_coin(tx["txid"], 0)
+    check("without a bestblock, the tip is asked for now rather than remembered",
+          got == want, f"{got} != {want}")
+    node.no_bestblock = False
+    real = node.gettxout
+    node.gettxout = lambda *a: dict(real(*a), confirmations=real(*a)["confirmations"] + 1)
+    got = W2.Chain(node).place_of_coin(tx["txid"], 0)
+    check("a depth that names a block not holding the transaction says nothing rather than "
+          "something wrong", got is None, str(got))
+    node.gettxout = real
+
+
+def offer_fund_precheck_cases():
+    """`v2-offer-fund` asks the book whether it would list the terms before it
+    locks any principal in them, and funds nothing when the answer is no."""
+    import argparse
+    from pignus import cli_v2 as CV
+    calls = {"book": [], "fund": 0}
+
+    class Node:
+        def getblockchaininfo(self):
+            return {"mediantime": 1_790_000_000, "chain": "regtest"}
+
+        def getaddressinfo(self, a):
+            return {"scriptPubKey": "0014" + "11" * 20, "unconfidential": a}
+
+        def getrawtransaction(self, txid, verbose=True):
+            return {"vout": [{"n": 0, "scriptPubKey": {"hex": calls["spk"]}}]}
+
+    def fake_book(base, path, body=None):
+        calls["book"].append((path, body))
+        if body is not None and body.get("check"):
+            return calls["answer"](body)
+        if path == "/v2/offers":
+            return {"offer_id": "o"}
+        raise AssertionError(path)
+
+    def fake_fund(node, offer, lots, fee_asset=None):
+        calls["fund"] += 1
+        calls["spk"] = offer.script_pubkey()
+        return "ef" * 32
+
+    args = argparse.Namespace(
+        book="http://book.invalid", debt_asset="bb" * 32, collateral_asset="aa" * 32,
+        oracles=None, oracle_key=A_KEY, beacon_asset="cc" * 32, oracle_threshold=None,
+        beacon_assets=None, precision=8, liq_bp=12500, target_bp=15000, bonus_bp=10500,
+        lot=100 * 10 ** 8, debt=100 * 10 ** 8, collateral=150 * 10 ** 8, lots=1, term_days=30,
+        recover_days=30, expiry_days=7, lender_address="addr", market="GOLD/USDX", yes=True)
+    saved = (CV._book, V2.fund_offer)
+    CV._book, V2.fund_offer = fake_book, fake_fund
+    try:
+        def refuse(body):
+            raise V2.V2Error("the book says HTTP 400: the offer's terms are refused: one lot's "
+                             "collateral is already below LIQ_BP at this price")
+        calls["answer"] = refuse
+        try:
+            CV.cmd_offer_fund(args, Node())
+            check("an offer the book would refuse to list is not funded", False, "it was")
+        except V2.V2Error as e:
+            check("an offer the book would refuse to list is not funded",
+                  calls["fund"] == 0 and "not funded" in str(e) and "LIQ_BP" in str(e), str(e))
+        check("the book was asked with the offer and no coin",
+              calls["book"] and calls["book"][0][1].get("check") is True
+              and "txid" not in calls["book"][0][1])
+        # A book that says yes but quotes a price the terms are under: the
+        # price is checked here as well, so a lagging book is not the last word.
+        calls["answer"] = lambda body: {"ok": True, "price": 50_000_000}
+        try:
+            CV.cmd_offer_fund(args, Node())
+            check("terms under LIQ_BP at the price the book quotes are not funded either", False)
+        except V2.V2Error as e:
+            check("terms under LIQ_BP at the price the book quotes are not funded either",
+                  calls["fund"] == 0 and "below LIQ_BP" in str(e), str(e))
+        calls["answer"] = lambda body: {"ok": True, "price": 100_000_000}
+        import io
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            CV.cmd_offer_fund(args, Node())
+        check("healthy terms the book confirms are funded and listed",
+              calls["fund"] == 1 and calls["book"][-1][0] == "/v2/offers"
+              and "txid" in calls["book"][-1][1])
+
+        # The funding is broadcast and the book then refuses the listing (or is
+        # down): the lender still leaves with everything needed to list or
+        # refund the coin.
+        def refuse_listing(base, path, body=None):
+            calls["book"].append((path, body))
+            if body is not None and body.get("check"):
+                return {"ok": True, "price": 100_000_000}
+            raise V2.V2Error("the book says HTTP 409: this offer is already listed")
+        CV._book = refuse_listing
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                CV.cmd_offer_fund(args, Node())
+            check("a listing refused after the funding is reported as a failure", False)
+        except V2.V2Error as e:
+            receipt = json.loads(out.getvalue().strip().splitlines()[-1])
+            check("a listing refused after the funding is reported as a failure, naming the "
+                  "funding", "FUNDED" in str(e) and "ef" * 32 in str(e), str(e))
+            check("and leaves a receipt with the terms, the coin and the body that lists it",
+                  receipt.get("registered") is False and receipt.get("txid") == "ef" * 32
+                  and receipt.get("vout") == 0 and receipt["register"]["txid"] == "ef" * 32
+                  and receipt["offer"] == receipt["register"]["offer"]
+                  and "already listed" in receipt.get("error", ""), json.dumps(receipt)[:300])
+    finally:
+        CV._book, V2.fund_offer = saved
+
+
+def service_sanity_cases(t):
+    import tempfile
+    from pignus.book import Book
+    from pignus.service_v2 import V2Service
+
+    check("V2Terms refuses a timestamp outside 32 bits",
+          any("Unix times" in x for x in terms(maturity=1 << 32, recover_after=(1 << 32) + 3600).sanity_check()))
+    healthy_offer = V2.V2Offer(t.with_borrower(), 100 * 10 ** 8, 105 * 10 ** 8, 150 * 10 ** 8, 1_795_000_000)
+    check("V2Offer.sanity_check accepts a healthy offer at the current price",
+          healthy_offer.sanity_check(price=100_000_000) == [])
+    check("V2Offer.sanity_check refuses an offer whose vault opens unhealthy at the current price",
+          any("below LIQ_BP" in x for x in healthy_offer.sanity_check(price=80_000_000)))
+    check("V2Offer.sanity_check refuses an expiry after maturity and non-positive amounts",
+          any("EXPIRY cannot come after MATURITY" in x
+              for x in V2.V2Offer(t.with_borrower(), 100, 105, 150, t.maturity + 1).sanity_check())
+          and any("lot is positive" in x
+                  for x in V2.V2Offer(t.with_borrower(), 0, 105, 150, 1_795_000_000).sanity_check()))
+
+    osec = bytes.fromhex("11" * 32)
+    okey = AF.xonly_pubkey(osec).hex()
+    ts = terms(oracle_x=okey, beacon_asset="00" * 32)
+    node = FakeNode()
+    node.mine([])
+    d = tempfile.mkdtemp(prefix="pignus-v2-svc-")
+    try:
+        book = Book(os.path.join(d, "book.json"))
+
+        class RecWrap:
+            def __init__(self, att):
+                self.att = att
+
+            def to_dict(self):
+                return self.att.to_dict()
+
+        class StubDaemon:
+            def __init__(self, price):
+                self.node = node
+                self.book = book
+                self.oracle_keys = {okey}
+                self.oracle_urls = ["http://127.0.0.1:9"]
+                self.oracle_key_by_url = {"http://127.0.0.1:9": okey}
+                self.oracle_bonds = {}
+                self.bond_errors = {}
+                self.oracle_beacons = {}
+                self.att_v2_by_oracle = {}
+                self.att_v2_history = {}
+                self.set_price(price)
+
+            def _att_key(self, key, market):
+                return f"{key}:{market}"
+
+            def _url_of_key(self, key):
+                return "http://127.0.0.1:9" if key == okey else None
+
+            def beacon_state(self, url, beacon):
+                return "none" if beacon == AF.NO_BEACON else "live"
+
+            def median_time(self):
+                return 1_790_000_500
+
+            def set_price(self, price):
+                att = AF.AttestationV2(
+                    bytes.fromhex(okey), AF.asset_from_display(ts.collateral_asset),
+                    AF.asset_from_display(ts.debt_asset), price, ts.precision, 1_790_000_400
+                ).sign(osec)
+                rw = RecWrap(att)
+                k = self._att_key(okey, "GOLD/USDX")
+                self.att_v2_by_oracle[k] = rw
+                self.att_v2_history[k] = [rw]
+
+        daemon = StubDaemon(100_000_000)   # 1.00 USDX per GOLD atom
+        svc = V2Service(daemon)
+
+        # POST /v2/offers rejects an already-unhealthy offer and accepts a healthy one.
+        bad_off = V2.V2Offer(ts.with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 110 * 10 ** 8, 1_795_000_000)
+        bad_tx = {"txid": "5a" * 32, "locktime": 0, "vin": [{"txid": "59" * 32, "vout": 0}],
+                  "vout": [vout(0, bad_off.script_pubkey(), ts.debt_asset, 100 * 10 ** 8)]}
+        node.mine([bad_tx])
+        code, body = svc.post("/v2/offers", {"offer": bad_off.to_json(), "txid": bad_tx["txid"], "vout": 0})
+        check("POST /v2/offers refuses an offer that opens unhealthy at the attested price",
+              code == 400 and "below LIQ_BP" in body.get("error", ""), json.dumps(body))
+
+        good_off = V2.V2Offer(ts.with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8, 1_795_000_000)
+        good_tx = {"txid": "5b" * 32, "locktime": 0, "vin": [{"txid": "58" * 32, "vout": 0}],
+                   "vout": [vout(0, good_off.script_pubkey(), ts.debt_asset, 100 * 10 ** 8)]}
+        node.mine([good_tx])
+        code, body = svc.post("/v2/offers", {"offer": good_off.to_json(), "txid": good_tx["txid"], "vout": 0})
+        check("POST /v2/offers accepts a healthy funded offer", code == 200, json.dumps(body)[:200])
+
+        # The same checks, asked BEFORE funding: no coin, nothing stored.
+        n_offers = len(book.list_v2("offers", "all", None))
+        code, body = svc.post("/v2/offers", {"offer": bad_off.to_json(), "check": True})
+        check("a check-only POST /v2/offers refuses terms already under LIQ_BP at the price",
+              code == 400 and "below LIQ_BP" in body.get("error", ""), json.dumps(body))
+        pre_off = V2.V2Offer(ts.with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8, 1_795_000_002)
+        code, body = svc.post("/v2/offers", {"offer": pre_off.to_json(), "check": True})
+        check("and confirms healthy terms with the price it checked them at, needing no coin",
+              code == 200 and body.get("ok") is True and body.get("price") == 100_000_000
+              and body.get("offer_id") == pre_off.offer_id(), json.dumps(body))
+        check("and stores nothing", len(book.list_v2("offers", "all", None)) == n_offers)
+        code, body = svc.post("/v2/offers", {"offer": V2.V2Offer(
+            terms(oracle_x=A_KEY).with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8,
+            1_795_000_000).to_json(), "check": True})
+        check("a check-only POST refuses an oracle the book does not quote too",
+              code == 400 and "does not quote" in body.get("error", ""), json.dumps(body))
+        code, body = svc.post("/v2/offers", {"offer": good_off.to_json(), "check": True})
+        check("a check-only POST refuses terms whose offer id is already listed open, "
+              "which registration would refuse after the funding",
+              code == 409 and body.get("offer_id") == good_off.offer_id()
+              and "already listed open" in body.get("error", ""), json.dumps(body))
+        dup_tx = {"txid": "6b" * 32, "locktime": 0, "vin": [{"txid": "6c" * 32, "vout": 0}],
+                  "vout": [vout(0, good_off.script_pubkey(), ts.debt_asset, 100 * 10 ** 8)]}
+        node.mine([dup_tx])
+        code, body = svc.post("/v2/offers", {"offer": good_off.to_json(), "txid": dup_tx["txid"], "vout": 0})
+        check("(registration itself refuses that second coin)", code == 409, json.dumps(body))
+
+        # A coin whose transaction the node cannot place -- in no block, not in
+        # the mempool -- opens nothing.
+        from pignus import service_v2 as SV
+        from pignus.book import Unlocated
+        gone_off = V2.V2Offer(ts.with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8, 1_795_000_003)
+        gone_tx = {"txid": "6d" * 32, "locktime": 0, "vin": [{"txid": "6e" * 32, "vout": 0}],
+                   "vout": [vout(0, gone_off.script_pubkey(), ts.debt_asset, 100 * 10 ** 8)]}
+        node.mine([gone_tx])
+        saved_where = SV._where_coin
+        SV._where_coin = lambda node_, coin: ("gone",)
+        try:
+            n_offers = len(book.list_v2("offers", "all", None))
+            code, body = svc.post("/v2/offers", {"offer": gone_off.to_json(), "txid": gone_tx["txid"],
+                                                 "vout": 0})
+            check("POST /v2/offers defers an offer whose coin the node cannot place",
+                  code == 503 and "cannot place" in body.get("error", ""), json.dumps(body))
+            check("and records nothing, so the watcher never reads it as open",
+                  len(book.list_v2("offers", "all", None)) == n_offers
+                  and book.get_v2("offers", gone_off.offer_id()) is None)
+            last_g = 1_790_000_100
+            g_tx = {"txid": "6f" * 32, "locktime": last_g, "vin": [{"txid": "70" * 32, "vout": 0}],
+                    "vout": [vout(0, V2.vault_spk(ts, 100 * 10 ** 8, last_g), ts.collateral_asset,
+                                  150 * 10 ** 8)]}
+            node.mine([g_tx])
+            n_loans = len(book.list_v2("loans", "all", None))
+            code, body = svc.post("/v2/loans", {"terms": ts.to_json(), "txid": g_tx["txid"], "vout": 0,
+                                                "debt": 100 * 10 ** 8, "last_time": last_g})
+            check("POST /v2/loans defers a vault coin the node cannot place",
+                  code == 503 and len(book.list_v2("loans", "all", None)) == n_loans, json.dumps(body))
+        finally:
+            SV._where_coin = saved_where
+        code, body = svc.post("/v2/offers", {"offer": gone_off.to_json(), "txid": gone_tx["txid"], "vout": 0})
+        check("and lists it once the node places it", code == 200 and body.get("status") == "open",
+              json.dumps(body)[:200])
+        for where in ({"in": "gone"}, {}, None):
+            try:
+                book.put_offer_v2(gone_off, V2.Coin("71" * 32, 0, 100 * 10 ** 8, ts.debt_asset,
+                                                    gone_off.script_pubkey()), where)
+                check(f"the book refuses an offer at place {where}", False)
+            except Unlocated:
+                check(f"the book refuses an offer at place {where}", True)
+
+        # POST /v2/loans rejects invalid terms, unknown oracle keys, and untracked
+        # underwater bait vaults (such as 1-atom collateral with a large debt).
+        last = 1_790_000_100
+        bad_t = ts
+        object.__setattr__(bad_t, "bonus_bp", 13000)
+        code, body = svc.post("/v2/loans", {"terms": bad_t.to_json(), "txid": "5c" * 32,
+                                            "vout": 0, "debt": 1000, "last_time": last})
+        object.__setattr__(bad_t, "bonus_bp", 10500)
+        check("POST /v2/loans refuses terms failing sanity_check",
+              code == 400 and "BONUS_BP" in body.get("error", ""), json.dumps(body))
+
+        stranger_t = terms(oracle_x=A_KEY)
+        code, body = svc.post("/v2/loans", {"terms": stranger_t.to_json(), "txid": "5c" * 32,
+                                            "vout": 0, "debt": 1000, "last_time": last})
+        check("POST /v2/loans refuses an oracle key the book does not quote",
+              code == 400 and "does not quote" in body.get("error", ""), json.dumps(body))
+
+        bait_debt = 500 * 10 ** 8
+        bait_tx = {"txid": "5d" * 32, "locktime": last, "vin": [{"txid": "57" * 32, "vout": 0}],
+                   "vout": [vout(0, V2.vault_spk(ts, bait_debt, last), ts.collateral_asset, 1)]}
+        node.mine([bait_tx])
+        code, body = svc.post("/v2/loans", {"terms": ts.to_json(), "txid": bait_tx["txid"],
+                                            "vout": 0, "debt": bait_debt, "last_time": last})
+        check("POST /v2/loans refuses an untracked 1-atom collateral bait vault",
+              code == 400 and "does not cover its debt" in body.get("error", ""), json.dumps(body))
+
+        ok_debt = 100 * 10 ** 8
+        ok_tx = {"txid": "5e" * 32, "locktime": last, "vin": [{"txid": "56" * 32, "vout": 0}],
+                 "vout": [vout(0, V2.vault_spk(ts, ok_debt, last), ts.collateral_asset, 150 * 10 ** 8)]}
+        node.mine([ok_tx])
+        code, body = svc.post("/v2/loans", {"terms": ts.to_json(), "txid": ok_tx["txid"],
+                                            "vout": 0, "debt": ok_debt, "last_time": last})
+        check("POST /v2/loans accepts a collateralized vault", code == 200, json.dumps(body)[:200])
+
+        # An offer-born vault already discovered by the watcher without its
+        # borrower_spk can still register its payout script even after the price
+        # falls under water.
+        born_tx = {"txid": "5f" * 32, "locktime": last, "vin": [{"txid": "55" * 32, "vout": 0}],
+                   "vout": [vout(0, V2.vault_spk(ts, ok_debt, last), ts.collateral_asset, 120 * 10 ** 8)]}
+        b_born = node.mine([born_tx])
+        born = book.open_v2_loan({
+            "terms": ts.with_borrower("", ts.borrower_hash), "borrower_hash": ts.borrower_hash,
+            "txid": born_tx["txid"], "vout": 0, "amount": 120 * 10 ** 8, "asset": ts.collateral_asset,
+            "spk": born_tx["vout"][0]["scriptPubKey"]["hex"], "debt": ok_debt, "last_time": last,
+            "where": {"in": "block", "height": b_born["height"], "blockhash": b_born["hash"]}})
+        daemon.set_price(50_000_000)   # price drops 50%: collateral worth 60 < 100 debt
+        code, body = svc.post("/v2/loans", {"terms": ts.to_json(), "txid": born_tx["txid"],
+                                            "vout": 0, "debt": ok_debt, "last_time": last})
+        check("POST /v2/loans still lets an already-tracked loan register borrower_spk after a price drop",
+              code == 200 and body["loan_id"] == born["loan_id"]
+              and body["terms"]["borrower_spk"] == ts.borrower_spk,
+              json.dumps(body)[:240])
     finally:
         import shutil
         shutil.rmtree(d, ignore_errors=True)

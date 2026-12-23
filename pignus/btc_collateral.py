@@ -744,24 +744,65 @@ def check_seize_request(request, require_offer=True):
             "agreed to: the lender's own signature over the offer can be made "
             "again over any strike. Refusing. `btc-seize-sighash --book` "
             "fetches it from the take.")
-    oid = R.offer_id(offered, loan.market, lots)
-    accepted = {"btc_offer_id": oid, "borrower_x": loan.borrower_x,
-                "h_w": loan.h_w, "borrower_prog": loan.borrower_prog,
-                "borrower_ver": loan.borrower_ver,
-                "prevault_txid": request.get("prevault_txid", ""),
-                "prevault_vout": request.get("prevault_vout", "")}
-    try:
-        ok = R.verify_take(loan.borrower_x, take_auth, **accepted)
-    except ValueError as e:
-        raise ValueError(f"this seizure request cannot be checked against the "
-                         f"borrower's acceptance: {e}") from None
-    if not ok:
-        raise ValueError(
-            "the borrower's acceptance in that seizure request does not verify "
-            "over THIS loan's terms. The borrower signed the id of the offer "
-            "they took, and these terms hash to a different id -- a strike, or "
-            "something else the lender signed, has changed since. Refusing.")
+    seize_request_payout(request, loan)
     return loan, want
+
+
+def borrower_payout_from_take(loan, take_auth, offer_lots=1,
+                              prevault_txid="", prevault_vout=""):
+    """The borrower's Sequentia payout program and witness version, as the
+    BORROWER signed them in their acceptance of the take.
+
+    Neither is in any Bitcoin script, so the seizure sighash does not pin them,
+    and the party asking for a seizure is the lender. A lender who could name
+    the borrower's program could name one that hashes to a repayment address
+    nobody paid, and a repayment check run against it would find nothing. So
+    the program and version are believed only under `take_auth`, a signature
+    by `loan.borrower_x` -- the key the Bitcoin vault itself is built from --
+    over the offer id, the borrower's own choices and the pre-vault outpoint.
+
+    Returns `(borrower_prog, borrower_ver)`. Raises ValueError whenever they
+    cannot be derived or do not verify, so every caller fails closed.
+    """
+    from . import btc_relay as R
+    if not take_auth:
+        raise ValueError(
+            "no borrower acceptance (`take_auth`) to read the borrower's "
+            "Sequentia payout from, so the repayment address cannot be "
+            "derived")
+    try:
+        prog = R.check_program(str(loan.borrower_prog or ""),
+                               loan.borrower_ver)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"the borrower's Sequentia payout program cannot be "
+                         f"read ({e}), so the repayment address cannot be "
+                         f"derived") from None
+    ver = int(loan.borrower_ver)
+    oid = R.offer_id(loan_to_dict(loan), loan.market, int(offer_lots or 1))
+    accepted = {"btc_offer_id": oid, "borrower_x": loan.borrower_x,
+                "h_w": loan.h_w, "borrower_prog": prog, "borrower_ver": ver,
+                "prevault_txid": prevault_txid, "prevault_vout": prevault_vout}
+    if not R.verify_take(loan.borrower_x, str(take_auth), **accepted):
+        raise ValueError(
+            "the borrower's acceptance does not verify over THIS loan's terms "
+            "and payout. The borrower signed the id of the offer they took and "
+            "the Sequentia program they are paid at; these hash to something "
+            "else -- a strike, a payout program, or another term the borrower "
+            "never agreed to, has changed since. Refusing.")
+    return prog, ver
+
+
+def seize_request_payout(request, loan=None):
+    """`borrower_payout_from_take` for a seizure request: the borrower's
+    payout as the borrower signed it, read with the request's own acceptance,
+    lot count and pre-vault outpoint. Raises ValueError when it cannot be."""
+    if loan is None:
+        loan = loan_from_dict(request["loan"])
+    return borrower_payout_from_take(
+        loan, str(request.get("take_auth") or ""),
+        offer_lots=int(request.get("offer_lots", 1) or 1),
+        prevault_txid=request.get("prevault_txid", ""),
+        prevault_vout=request.get("prevault_vout", ""))
 
 
 def seize_is_justified(loan, attestation, strike=None, oracle_keys=None) -> bool:
@@ -1281,25 +1322,61 @@ def tx_depth(node, txid, vout_hint=0, scan_depth=SPEND_SCAN_DEPTH):
     return -1, None
 
 
+def _rpc_not_found(e):
+    """Whether an RPC failure is the node saying "no such transaction" (code
+    -5), as opposed to a node that could not answer at all. Only the first is
+    an answer: a transaction that left the mempool between the listing and the
+    lookup is gone, while a timeout or a refused connection says nothing about
+    where anything is."""
+    return getattr(e, "code", None) == -5
+
+
+def mempool_transactions(node):
+    """Every transaction in `node`'s mempool, decoded.
+
+    One that leaves the mempool between the listing and the lookup -- mined,
+    replaced, evicted -- is skipped, because the node said so (RPC -5). Any
+    other failure propagates: a lookup that timed out is not a transaction that
+    is not there, and a scan that skipped it would report a repayment sitting
+    in the mempool as absent."""
+    out = []
+    for mtxid in node.getrawmempool() or []:
+        try:
+            out.append(node.getrawtransaction(mtxid, True))
+        except Exception as e:                          # noqa: BLE001
+            if _rpc_not_found(e):
+                continue
+            raise
+    return out
+
+
 def spend_witness(node, txid, vout, since_height=None,
-                  scan_depth=SPEND_SCAN_DEPTH):
+                  scan_depth=SPEND_SCAN_DEPTH, strict=False):
     """Find the transaction that spent an outpoint and return its witness.
 
     Returns (spend_txid, witness_items, confirmations) or None. The mempool is
     checked first, then blocks backwards from the tip, because the interesting
     case -- a secret just published -- is always recent.
+
+    `strict` makes a mempool that cannot be read an error rather than an empty
+    one, for a caller that will act on "nothing found".
     """
-    try:
-        for mtxid in node.getrawmempool():
-            try:
-                raw = node.getrawtransaction(mtxid, True)
-            except Exception:                           # noqa: BLE001
-                continue
-            for vin in raw.get("vin", []):
-                if vin.get("txid") == txid and int(vin.get("vout", -1)) == int(vout):
-                    return mtxid, vin.get("txinwitness") or [], 0
-    except Exception:                                   # noqa: BLE001
-        pass
+    if strict:
+        txs = mempool_transactions(node)
+    else:
+        txs = []
+        try:
+            for mtxid in node.getrawmempool() or []:
+                try:
+                    txs.append(node.getrawtransaction(mtxid, True))
+                except Exception:                       # noqa: BLE001
+                    continue
+        except Exception:                               # noqa: BLE001
+            pass
+    for raw in txs:
+        for vin in raw.get("vin", []):
+            if vin.get("txid") == txid and int(vin.get("vout", -1)) == int(vout):
+                return raw.get("txid"), vin.get("txinwitness") or [], 0
     tip = int(node.getblockcount())
     floor = max(0, tip - scan_depth) if since_height is None else max(0, int(since_height))
     for h in range(tip, floor - 1, -1):
@@ -1380,6 +1457,375 @@ def preimage_from_claim(node, claim_txid, vout=0, expect_hash=None):
         if secret is not None:
             return secret
     raise ValueError("no 32-byte preimage in that transaction's witnesses")
+
+
+def verify_repayment_outpoint(node, loan, txid, vout,
+                              scan_depth=SPEND_SCAN_DEPTH):
+    """Verify whether `txid:vout` on Sequentia `node` is an active repayment
+    for `loan`, or one the lender has already claimed.
+
+    Returns `{"state": "repaid", "txid", "vout", "confirmations"}` when an
+    explicit output of `loan.debt` in `loan.debt_asset` currently sits unspent
+    at `loan.repayment_spk()`, `{"state": "claimed", "txid", "vout",
+    "claim_txid", "secret_t", "confirmations"}` when that outpoint was already
+    spent through its CLAIM leaf revealing the 32-byte preimage of
+    `loan.payment_hash`, or `None` when neither holds.
+    """
+    if not loan.payment_hash or not txid:
+        return None
+    spk = loan.repayment_spk().hex()
+    want = int(loan.debt)
+    tip = int(node.getblockcount())
+    out = node.gettxout(str(txid), int(vout), True)
+    if out is not None:
+        if "value" not in out:
+            return None
+        if out.get("scriptPubKey", {}).get("hex") != spk:
+            return None
+        if out.get("asset") not in (None, loan.debt_asset):
+            return None
+        if _atoms(out["value"]) != want:
+            return None
+        conf = int(out.get("confirmations", 0) or 0)
+        if conf == 0 and int(loan.repay_deadline or 0) and tip >= int(loan.repay_deadline):
+            return None
+        return {"state": "repaid", "txid": str(txid).lower(),
+                "vout": int(vout), "confirmations": conf}
+    found = spend_witness(node, str(txid), int(vout), scan_depth=scan_depth,
+                          strict=True)
+    if found:
+        spend_txid, witness, conf = found
+        secret = _preimage_from_witness(witness, expect_hash=loan.payment_hash)
+        if secret is not None:
+            return {"state": "claimed", "txid": str(txid).lower(),
+                    "vout": int(vout), "claim_txid": spend_txid,
+                    "secret_t": secret.hex(), "confirmations": int(conf)}
+    return None
+
+
+# A node runs one `scantxoutset` at a time, for every caller it has: a second
+# one started while the first walks the UTXO set is refused outright rather
+# than queued. Two services reading the same node -- a book's repayment watcher
+# and an oracle asked to co-sign a seizure -- meet that as an error neither
+# caused, so a refusal of that kind is waited out briefly rather than reported.
+SCAN_BUSY_RETRIES = 20
+SCAN_BUSY_WAIT = 0.25
+
+
+class RepaymentScanIncomplete(RuntimeError):
+    """A repayment search that could not look everywhere a repayment could be.
+
+    Raised only after every check that CAN find one has found nothing, so it
+    never hides a repayment: it means "nothing found, and not everything was
+    looked at". A caller that reads it as "no repayment" has turned a gap in
+    its own view of the chain into a seizure."""
+
+
+def scan_utxos(node, descriptors, retries=SCAN_BUSY_RETRIES,
+               wait=SCAN_BUSY_WAIT):
+    """`scantxoutset start` over `descriptors`, retried while the node says
+    another scan is already in progress. Any other failure, a scan still busy
+    after `retries`, and an answer that is not a COMPLETE scan propagate so the
+    caller fails closed.
+
+    Complete means `success` is exactly true and `unspents` is a list. A scan
+    aborted part-way (`scantxoutset abort` from another caller, a node shutting
+    down) answers `{"success": false}`, and that is "I stopped looking", not
+    "there is nothing there"."""
+    import time as _time
+    attempt = 0
+    while True:
+        try:
+            res = node.scantxoutset("start", list(descriptors))
+            break
+        except Exception as e:                          # noqa: BLE001
+            if "in progress" not in str(e).lower() or attempt >= int(retries):
+                raise
+        attempt += 1
+        _time.sleep(float(wait))
+    if not (isinstance(res, dict) and res.get("success") is True
+            and isinstance(res.get("unspents"), list)):
+        raise RepaymentScanIncomplete(
+            "the node's UTXO scan did not complete (it answered "
+            f"{str(res)[:120]}), so it says nothing about what is unspent")
+    return res
+
+
+def find_claim_in_blocks(node, payment_hash, lo, hi, block_cache=None,
+                         walked=None):
+    """The newest claim in blocks `hi` down to `lo` (inclusive) whose witness
+    reveals the preimage of `payment_hash`, as `(height, tx, vin, secret)`, or
+    None. `block_cache` (height -> (hash, block)) lets one pass over many
+    loans read each block once; a cached block whose hash is no longer the
+    chain's at that height is read again.
+
+    The blocks walked are ONE chain or the walk raises
+    `RepaymentScanIncomplete`: each block's `previousblockhash` must be the
+    hash the node names for the height below it when that height is read,
+    and each block read must be the one asked for. A reorg landing part-way
+    through would otherwise pair the newer blocks of one chain with the older
+    blocks of another, and report a span as walked that no chain ever held.
+
+    `walked`, when given, is filled with height -> (hash, previousblockhash)
+    for every block examined, read in the same step as the block itself. A
+    caller that records a watermark takes its hash from here -- the block it
+    actually looked at -- never from a lookup made after the walk, when the
+    chain may already be another one."""
+    phash = str(payment_hash or "").lower()
+    above = None            # the previousblockhash of the block just walked
+    for h in range(int(hi), int(lo) - 1, -1):
+        bh = node.getblockhash(h)
+        if above is not None and bh != above:
+            raise RepaymentScanIncomplete(
+                f"the chain changed while blocks {int(lo)}..{int(hi)} were "
+                f"walked: block {h + 1} follows {above}, but the node now "
+                f"names {bh} at height {h}")
+        hit = block_cache.get(h) if block_cache is not None else None
+        if hit is not None and hit[0] == bh:
+            block = hit[1]
+        else:
+            block = node.getblock(bh, 2)
+            if block_cache is not None:
+                block_cache[h] = (bh, block)
+        if block.get("hash") not in (None, bh):
+            raise RepaymentScanIncomplete(
+                f"asked for block {bh} at height {h}, the node answered with "
+                f"{block.get('hash')}")
+        above = block.get("previousblockhash")
+        if h > 0 and not above:
+            raise RepaymentScanIncomplete(
+                f"block {bh} at height {h} did not report previousblockhash; "
+                f"chain continuity cannot be verified")
+        if walked is not None:
+            walked[h] = (bh, above)
+        for tx in block.get("tx", []):
+            for vin in tx.get("vin", []):
+                secret = _preimage_from_witness(vin.get("txinwitness") or [],
+                                                expect_hash=phash)
+                if secret is not None:
+                    return h, tx, vin, secret
+    return None
+
+
+def check_walk_anchor(walked, covered, lo):
+    """Raise `RepaymentScanIncomplete` unless a walk that started at `lo`,
+    just above a caller's watermark `covered` = (through, hash), sits on the
+    block that watermark recorded.
+
+    A watermark says every block up to `through` was walked, on the chain
+    whose block `through` is `hash`. A walk from `through + 1` extends that
+    only if the block it started from names `hash` as its parent; otherwise
+    the chain below the walk changed after the watermark was checked, and
+    the two spans are of different chains."""
+    if covered is None or int(lo) != int(covered[0]) + 1:
+        return
+    got = (walked or {}).get(int(lo))
+    if got is None:
+        return
+    if not got[1] or got[1] != covered[1]:
+        raise RepaymentScanIncomplete(
+            f"block {int(lo)} no longer follows the watermark's block "
+            f"{covered[1]} at height {int(covered[0])}: the chain below this "
+            f"walk changed after the watermark was checked")
+
+
+def _mempool_repayment(mem_txs, loan, spk, want):
+    """An output in `mem_txs` paying exactly `want` of `loan.debt_asset` to
+    `spk` and not spent by another of them, as a zero-confirmation
+    `{"state": "repaid", ...}`, or None. Says nothing about the deadline."""
+    mem_spent = {(vin.get("txid"), int(vin.get("vout", -1)))
+                 for tx in mem_txs for vin in tx.get("vin", [])}
+    for tx in mem_txs:
+        for o in tx.get("vout", []):
+            n_idx = int(o.get("n", 0))
+            if (tx.get("txid"), n_idx) in mem_spent or "value" not in o:
+                continue
+            if o.get("scriptPubKey", {}).get("hex") != spk:
+                continue
+            if o.get("asset") not in (None, loan.debt_asset):
+                continue
+            if _atoms(o["value"]) == want:
+                return {"state": "repaid", "txid": str(tx["txid"]).lower(),
+                        "vout": n_idx, "confirmations": 0}
+    return None
+
+
+def repayment_in_mempool(node, loan):
+    """A repayment output of `loan` sitting unspent in `node`'s mempool right
+    now, as `{"state": "repaid", "txid", "vout", "confirmations": 0}`, or
+    None -- WHATEVER the loan's deadline says.
+
+    `repayment_on_chain` ignores a zero-confirmation repayment once the
+    deadline has passed, because one that arrives that late does not stop a
+    seizure. That is a rule about what counts, not about what exists: a
+    repayment that confirmed in time and was put back in the mempool by a
+    reorg is still there, and this is how a caller deciding whether a
+    repayment is GONE tells the two apart. RPC failures propagate."""
+    if not loan.payment_hash:
+        return None
+    return _mempool_repayment(mempool_transactions(node), loan,
+                              loan.repayment_spk().hex(), int(loan.debt))
+
+
+def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
+                       since_height=None, scan_depth=SPEND_SCAN_DEPTH,
+                       block_cache=None, covered=None, walked=None):
+    """Inspect Sequentia `node` directly for any active or claimed repayment of
+    `loan`, without relying on a transaction index or any party's report.
+
+    Checks `repay_txid:repay_vout` when given, scans confirmed UTXOs at
+    `loan.repayment_spk()` via `scantxoutset`, checks the mempool for a claim
+    witness revealing the preimage of `loan.payment_hash` and -- only before
+    `loan.repay_deadline`, since one that arrives later does not count against
+    a seizure -- for an unspent zero-confirmation repayment output, and walks
+    blocks for a confirmed claim revealing that preimage. (Whether such a late
+    repayment is physically in the mempool is `repayment_in_mempool`.)
+
+    The first three see everything that is there now, and the first of them
+    to find a repayment answers: the walk does not run, and no block is
+    examined. The walk is the only way to see a repayment the lender has
+    already CLAIMED -- the claim spends the repayment, so it is in no UTXO set
+    -- and it sees only the blocks it walks. `since_height` is the lowest
+    Sequentia height a claim of this loan could be in (the loan's own start,
+    or the height above a caller's watermark); the walk must reach it, and at
+    most `scan_depth` blocks are walked. Nothing found raises
+    `RepaymentScanIncomplete` instead of returning None when `since_height`
+    is unknown (None), further back than `scan_depth` allows, or above the
+    node's tip -- a node behind the chain the loan was recorded on cannot
+    rule a claim out -- so absence is only ever reported over a window that
+    covers the whole of the loan.
+
+    `covered` = (through, hash) is the caller's watermark when `since_height`
+    is `through + 1`: every block up to `through` already walked, on the
+    chain whose block `through` is `hash`. The walk must start on that block
+    (its lowest block's parent is `hash`), and a start just above the tip is
+    complete only when `through` IS the tip and still has that hash -- the
+    one case where there is nothing left to walk. `walked`, when given, is
+    filled with height -> (hash, previousblockhash) for every block the walk
+    examined (see `find_claim_in_blocks`); it stays empty when an earlier
+    check answered.
+
+    Lets RPC failures propagate so callers fail closed, raises
+    `RepaymentScanIncomplete` for an incomplete UTXO scan or a chain that
+    changed under the walk, and raises ValueError when the loan names no
+    payout programs to build the repayment address from.
+    """
+    phash = str(loan.payment_hash or "").lower()
+    if not phash:
+        return None
+    # The repayment address is the one thing every check below hangs on. A
+    # loan that cannot name it is one whose repayment cannot be looked for,
+    # and "looked and found nothing" must never be what that reads as.
+    spk = loan.repayment_spk().hex()
+    if repay_txid:
+        got = verify_repayment_outpoint(node, loan, repay_txid, repay_vout,
+                                        scan_depth=scan_depth)
+        if got is not None:
+            return got
+    tip = int(node.getblockcount())
+    want = int(loan.debt)
+    desc = node.getdescriptorinfo(f"raw({spk})")["descriptor"]
+    res = scan_utxos(node, [desc])
+    sc_height = int(res.get("height", 0) or 0)
+    sc_best = res.get("bestblock")
+    sc_tip = sc_height or tip
+    for u in res["unspents"]:
+        if u.get("asset") not in (None, loan.debt_asset):
+            continue
+        if _atoms(u.get("amount", 0)) != want:
+            continue
+        uh = int(u.get("height", 0) or 0)
+        conf = max(1, sc_tip - uh + 1) if sc_tip and uh else 1
+        return {"state": "repaid", "txid": str(u["txid"]).lower(),
+                "vout": int(u["vout"]), "confirmations": conf}
+    mem_txs = mempool_transactions(node)
+    for tx in mem_txs:
+        for vin in tx.get("vin", []):
+            secret = _preimage_from_witness(vin.get("txinwitness") or [],
+                                            expect_hash=phash)
+            if secret is not None:
+                return {"state": "claimed", "txid": str(vin.get("txid") or "").lower(),
+                        "vout": int(vin.get("vout", 0) or 0),
+                        "claim_txid": tx["txid"], "secret_t": secret.hex(),
+                        "confirmations": 0}
+    if not int(loan.repay_deadline or 0) or tip < int(loan.repay_deadline):
+        got = _mempool_repayment(mem_txs, loan, spk, want)
+        if got is not None:
+            return got
+    # Re-read the chain tip after scantxoutset and mempool reads: if a claim
+    # confirmed in a block that landed between getblockcount() and the UTXO
+    # scan, the historical walk must reach at least sc_tip (and verify the
+    # UTXO scan's bestblock still sits on the walked chain) so that block
+    # cannot fall between the UTXO scan and the walk.
+    walk_tip = max(tip, sc_tip, int(node.getblockcount()))
+    window_floor = max(0, walk_tip - int(scan_depth) + 1)
+    need = None if since_height is None else max(0, int(since_height))
+    floor = window_floor if need is None else max(need, window_floor)
+    seen = {} if walked is None else walked
+    hit = find_claim_in_blocks(node, phash, floor, walk_tip, block_cache,
+                               walked=seen)
+    if hit is not None:
+        h, tx, vin, secret = hit
+        return {"state": "claimed",
+                "txid": str(vin.get("txid") or "").lower(),
+                "vout": int(vin.get("vout", 0) or 0),
+                "claim_txid": tx["txid"], "secret_t": secret.hex(),
+                "confirmations": walk_tip - h + 1, "height": h}
+    if sc_best:
+        if sc_tip in seen:
+            if seen[sc_tip][0] != sc_best:
+                raise RepaymentScanIncomplete(
+                    f"the chain changed after scantxoutset: UTXO scan saw "
+                    f"block {sc_best} at height {sc_tip}, but the block walk "
+                    f"examined {seen[sc_tip][0]}")
+        elif node.getblockhash(sc_tip) != sc_best:
+            raise RepaymentScanIncomplete(
+                f"the chain changed after scantxoutset: UTXO scan saw "
+                f"block {sc_best} at height {sc_tip}, which is no longer on "
+                f"the active chain")
+    if need is None:
+        raise RepaymentScanIncomplete(
+            "no repayment found, but the height this loan started at is not "
+            "known, so a claim older than the "
+            f"{walk_tip - floor + 1} block(s) walked cannot be ruled out")
+    if need > walk_tip:
+        through = None if covered is None else int(covered[0])
+        if not (through == walk_tip and need == walk_tip + 1
+                and node.getblockhash(walk_tip) == covered[1]):
+            raise RepaymentScanIncomplete(
+                f"no repayment found, but this node's tip {walk_tip} is below "
+                f"block {need}, where the search was to start: a node behind "
+                f"the chain this loan was recorded on cannot rule a claim out")
+        return None
+    if floor > need:
+        raise RepaymentScanIncomplete(
+            f"no repayment found in blocks {floor}..{walk_tip}, but this loan could "
+            f"have been repaid and claimed from block {need}: the "
+            f"{int(scan_depth)}-block window does not reach back that far")
+    check_walk_anchor(seen, covered, need)
+    return None
+
+
+def height_at_time(node, when):
+    """The highest Sequentia height whose median time is at or before `when`
+    (a Unix time), or 0. Median time never decreases along a chain, so this is
+    a binary search; it is how a record that kept only WHEN it was made is
+    given a height a scan can start from."""
+    lo, hi = 0, int(node.getblockcount())
+
+    def mtp(h):
+        head = node.getblockheader(node.getblockhash(h))
+        return int(head.get("mediantime") or head.get("time") or 0)
+
+    if mtp(hi) <= int(when):
+        return hi
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if mtp(mid) <= int(when):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 # How deep the PARENT chain's block must be before a Sequentia transaction
@@ -1588,27 +2034,15 @@ def fund_bitcoin(btc_node, loan, feerate=None, broadcast=True, prevault=None):
     return dec["txid"], vout, signed["hex"]
 
 
-def collateral_committed(btc_node, loan, funding_txid, funding_vout,
-                         min_conf=1, prevault=None):
-    """Is THIS loan's collateral really in THAT outpoint, and buried?
-
-    Confirmations alone prove nothing: any confirmed output in the world has
-    them. What matters is that the output pays this loan's own script for
-    exactly the agreed amount, which is the only thing that makes the
-    borrower's side of the bargain real. Returns (ok, reason).
-    """
+def collateral_output_check(out, loan, min_conf=1, prevault=None):
+    """Judge one `gettxout` answer `out` as this loan's collateral: (True or
+    False, reason). Taking the answer rather than the outpoint lets a caller
+    that has already asked judge exactly what it was told, instead of asking
+    a second time and judging a different answer."""
     use_prevault = bool(loan.h_w and loan.abort_after) if prevault is None \
         else bool(prevault)
     want_spk = (loan.prevault_spk() if use_prevault else loan.funding_spk()).hex()
     want_value = loan.prevault_value() if use_prevault else int(loan.btc_amount)
-    try:
-        # The mempool counts for FINDING it -- an unconfirmed funding is the
-        # ordinary case a minute after a borrower broadcasts, and "unknown" is
-        # the wrong thing to tell an operator about it. Depth is what the gate
-        # below is for.
-        out = btc_node.gettxout(funding_txid, int(funding_vout), True)
-    except Exception as e:                              # noqa: BLE001
-        return False, f"the Bitcoin node could not read that outpoint: {e}"
     if out is None:
         # The ORDINARY case first. The origination order has the borrower
         # broadcast last -- after the lender's release has verified -- so
@@ -1634,6 +2068,43 @@ def collateral_committed(btc_node, loan, funding_txid, funding_vout,
         return False, (f"waiting for the collateral to confirm: {conf} of the "
                        f"{min_conf} confirmation(s) required")
     return True, f"collateral confirmed at depth {conf}"
+
+
+def collateral_state(btc_node, loan, funding_txid, funding_vout, min_conf=1,
+                     prevault=None):
+    """Whether THIS loan's collateral is in THAT outpoint, in three states:
+    (True, reason) committed, (False, reason) the node answered and it is not
+    (absent, someone else's coin, the wrong amount, too shallow), and
+    (None, reason) the node could not be asked. The third is not the second:
+    a node that timed out has said nothing about whether a coin exists, and a
+    caller that frees a lot or ends a take on it has acted on nothing."""
+    try:
+        # The mempool counts for FINDING it -- an unconfirmed funding is the
+        # ordinary case a minute after a borrower broadcasts, and "unknown" is
+        # the wrong thing to tell an operator about it. Depth is what the gate
+        # below is for.
+        out = btc_node.gettxout(funding_txid, int(funding_vout), True)
+    except Exception as e:                              # noqa: BLE001
+        return None, f"the Bitcoin node could not read that outpoint: {e}"
+    return collateral_output_check(out, loan, min_conf=min_conf,
+                                   prevault=prevault)
+
+
+def collateral_committed(btc_node, loan, funding_txid, funding_vout,
+                         min_conf=1, prevault=None):
+    """Is THIS loan's collateral really in THAT outpoint, and buried?
+
+    Confirmations alone prove nothing: any confirmed output in the world has
+    them. What matters is that the output pays this loan's own script for
+    exactly the agreed amount, which is the only thing that makes the
+    borrower's side of the bargain real. Returns (ok, reason); `ok` is False
+    both when the coin is not there and when the node could not be asked --
+    right for a gate that only ever proceeds on yes. A caller that must tell
+    those apart uses `collateral_state`.
+    """
+    state, why = collateral_state(btc_node, loan, funding_txid, funding_vout,
+                                  min_conf=min_conf, prevault=prevault)
+    return state is True, why
 
 
 def funding_confirmed(btc_node, loan, funding_txid, funding_vout, min_conf=1):

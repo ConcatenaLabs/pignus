@@ -569,16 +569,45 @@ def _explicit_utxos(node, exclude=()):
     return out
 
 
-def prepare_explicit(node, wants, fee_asset):
+def _fee_of(node, tx_hex):
+    """(asset, atoms) of the one explicit fee a raw transaction carries, read
+    off the transaction itself. Raises when it carries none, or fees in more
+    than one asset: that is not a transaction whose cost can be named."""
+    fees = {}
+    for o in node.decoderawtransaction(tx_hex).get("vout", []):
+        spk = o.get("scriptPubKey") or {}
+        if spk.get("type") != "fee" and spk.get("hex", None) != "":
+            continue
+        if "value" not in o or not o.get("asset"):
+            raise ValueError("the preparing transaction carries a fee whose "
+                             "amount or asset is not explicit")
+        a = str(o["asset"]).lower()
+        fees[a] = fees.get(a, 0) + atoms(o["value"])
+    if len(fees) != 1:
+        raise ValueError(f"the preparing transaction pays fees of {fees}, not "
+                         f"one fee in one asset")
+    return next(iter(fees.items()))
+
+
+def prepare_explicit(node, wants, fee_asset, before_send=None):
     """Give the wallet EXPLICIT coins for `wants` ({asset: atoms}).
 
     A covenant reads the amounts it checks, so every input of a covenant
     transaction must be unblinded -- and a node wallet's change is blinded
     the moment it has ever held a blinded coin, which in practice is always.
-    So before composing, pay the wallet's own unconfidential address exactly
-    what is needed: that output is explicit, spendable at zero confirmations,
-    and sized so the covenant transaction has no change in that asset at all.
-    Returns the txids of the preparing transactions.
+    So before composing, pay the wallet's own unconfidential addresses exactly
+    what is needed, in ONE transaction: each output is explicit, spendable at
+    zero confirmations, and sized so the covenant transaction has no change in
+    that asset at all. Returns the txids of the preparing transactions.
+
+    The preparing transaction is BUILT before anything is decided on it:
+    created, funded by the wallet with its fee in `fee_asset`
+    (`fundrawtransaction`), and its fee read off the funded transaction.
+    `before_send(fee_asset, fee_atoms, wants)` is then called with that fee --
+    the one the transaction carries, not an estimate of it -- before it is
+    blinded, signed or broadcast; a caller that raises there has spent
+    nothing. The transaction signed and broadcast is checked to carry that
+    same fee.
 
     `fee_asset` is required. The preparing send pays a fee like any other
     transaction, and there is no default fee asset on this chain: picking one
@@ -587,17 +616,29 @@ def prepare_explicit(node, wants, fee_asset):
     if not fee_asset:
         raise ValueError("prepare_explicit needs the asset its own sends pay "
                          "their fee in; there is no default fee asset here")
-    txids = []
+    outs = []
     for asset, amount in wants.items():
         amount = max(int(amount), PREP_MIN)
         addr = node.getnewaddress("", "bech32")
         info = node.getaddressinfo(addr)
         addr = info.get("unconfidential") or addr
-        kw = dict(address=addr,
-                  amount=_units(amount),
-                  assetlabel=asset, fee_asset_label=fee_asset)
-        txids.append(node.sendtoaddress(**kw))
-    return txids
+        outs.append({addr: _units(amount), "asset": asset})
+    if not outs:
+        return []
+    raw = node.createrawtransaction([], outs)
+    funded = node.fundrawtransaction(raw, {"fee_asset": fee_asset})
+    fee = _fee_of(node, funded["hex"])
+    if before_send is not None:
+        before_send(fee[0], int(fee[1]), dict(wants))
+    blinded = node.blindrawtransaction(funded["hex"])
+    signed = node.signrawtransactionwithwallet(blinded)
+    if not signed.get("complete"):
+        raise ValueError("the wallet could not sign the transaction that "
+                         f"prepares explicit coins: {signed.get('errors')}")
+    if _fee_of(node, signed["hex"]) != fee:
+        raise ValueError("the preparing transaction's fee changed between "
+                         "funding and signing; not broadcasting it")
+    return [node.sendrawtransaction(signed["hex"])]
 
 
 def _holdings(node):
@@ -611,7 +652,7 @@ def _holdings(node):
 
 
 def select_funding(node, wants, exclude=(), prepare=True, prep_fee_asset=None,
-                   on_prepare=None):
+                   on_prepare=None, before_prepare=None):
     """Pick explicit wallet utxos covering `wants` ({asset: atoms}).
 
     Exact-size coins first (a prepared coin leaves no change), then largest
@@ -626,7 +667,12 @@ def select_funding(node, wants, exclude=(), prepare=True, prep_fee_asset=None,
     publishes a rate for, preferring the assets already being spent. Nothing
     falls back to a privileged asset: there isn't one. `on_prepare(asset,
     wants, txids)` is called when coins were prepared, so a caller can say which
-    asset paid for it.
+    asset paid for it. `before_prepare(asset, fee_atoms, wants)` is called
+    BEFORE anything is signed or broadcast, with the fee asset and the fee the
+    funded preparing transaction actually carries (see `prepare_explicit`):
+    a caller whose decision depends on what the whole operation costs raises
+    there, and nothing has been spent. The fee it is handed is the fee that
+    is then paid.
 
     Raises naming the asset that is short, because the node's own error for an
     unbalanced transaction does not.
@@ -681,7 +727,8 @@ def select_funding(node, wants, exclude=(), prepare=True, prep_fee_asset=None,
         if locks:
             node.lockunspent(False, locks)
         try:
-            txids = prepare_explicit(node, full, asset)
+            txids = prepare_explicit(node, full, asset,
+                                     before_send=before_prepare)
         finally:
             if locks:
                 node.lockunspent(True, locks)

@@ -348,6 +348,94 @@ def main():
           bk.forward_only(tid2, {"status": "refunded"}).get("status")
           == "refunded")
 
+    print("\n== unfunded signed takes expire quickly; reservations check leases atomically ==")
+    from pignus.book import _holds_lot                  # noqa: PLC0415
+    t0 = 1_800_000_000
+    unsigned_rec = {"status": "reserved", "created": t0}
+    check("an unsigned reservation holds its lot within take_ttl",
+          _holds_lot(unsigned_rec, t0 + 300, 300, 21600, 900))
+    check("and releases its lot past take_ttl",
+          not _holds_lot(unsigned_rec, t0 + 301, 300, 21600, 900))
+    unfunded_signed = {"status": "signed", "created": t0, "signed_at": t0}
+    check("an unfunded signed take holds its lot within unfunded_signed_ttl (15 min)",
+          _holds_lot(unfunded_signed, t0 + 900, 300, 21600, 900))
+    check("and releases its lot after 15 min rather than locking the offer for 6 hours",
+          not _holds_lot(unfunded_signed, t0 + 901, 300, 21600, 900))
+    funded_signed = {"status": "signed", "created": t0, "signed_at": t0,
+                     "btc_funded": True}
+    check("a funded signed take keeps holding its lot for the full 6-hour confirmation window",
+          _holds_lot(funded_signed, t0 + 3600, 300, 21600, 900)
+          and not _holds_lot(funded_signed, t0 + 21601, 300, 21600, 900))
+
+    bk2 = Book(os.path.join(tempfile.mkdtemp(), "book2.json"))
+    bk2.btc_offers["o1"] = {"btc_offer_id": "o1", "lots": 1, "status": "open"}
+    r_exp = bk2.put_btc_take({"btc_offer_id": "o1", "loan": {"h_w": "01" * 32},
+                              "prevault_txid": "11" * 32, "prevault_vout": 0,
+                              "status": "reserved", "created": t0},
+                             lots_of="o1", take_ttl=300)
+    try:
+        bk2.accept_btc_presig(r_exp["take_id"], "aa" * 64, take_ttl=300,
+                              now=t0 + 301)
+        check("accept_btc_presig refuses an expired reservation", False)
+    except TakeMoved as e:
+        check("accept_btc_presig refuses an expired reservation",
+              "expired" in str(e))
+    check("and marks the expired reservation terminal so its lot stays free",
+          bk2.btc_take(r_exp["take_id"])["status"] == "expired")
+
+    r_ok = bk2.put_btc_take({"btc_offer_id": "o1", "loan": {"h_w": "02" * 32},
+                             "prevault_txid": "12" * 32, "prevault_vout": 0,
+                             "status": "reserved", "created": t0 + 310},
+                            lots_of="o1", take_ttl=300)
+    bk2.accept_btc_presig(r_ok["take_id"], "bb" * 64, take_ttl=300,
+                          now=t0 + 320)
+    check("accept_btc_presig advances a live reservation to pending",
+          bk2.btc_take(r_ok["take_id"])["status"] == "pending")
+    # Simulate a second stale reservation trying to advance while the single lot
+    # is already held by `r_ok`.
+    bk2.btc_takes["stale"] = {"take_id": "stale", "btc_offer_id": "o1",
+                              "loan": {"h_w": "03" * 32},
+                              "prevault_txid": "13" * 32, "prevault_vout": 0,
+                              "status": "reserved", "created": t0 + 315}
+    try:
+        bk2.accept_btc_presig("stale", "cc" * 64, take_ttl=300, now=t0 + 325)
+        check("accept_btc_presig refuses when no free lot remains on the offer",
+              False)
+    except TakeMoved as e:
+        check("accept_btc_presig refuses when no free lot remains on the offer",
+              "lot" in str(e))
+    bk2.btc_offers["o1"]["status"] = "withdrawn"
+    try:
+        bk2.accept_btc_adaptor(r_ok["take_id"], take_ttl=300, now=t0 + 330,
+                               release_sig="dd" * 64)
+        check("accept_btc_adaptor refuses when the offer has been withdrawn",
+              False)
+    except TakeMoved as e:
+        check("accept_btc_adaptor refuses when the offer has been withdrawn",
+              "closed" in str(e))
+    bk2.btc_offers["o1"]["status"] = "open"
+    try:
+        bk2.accept_btc_adaptor(r_ok["take_id"], take_ttl=300, now=t0 + 330,
+                               release_sig="dd" * 64)
+        check("accept_btc_adaptor also refuses when another take holds the offer's lot",
+              False)
+    except TakeMoved as e:
+        check("accept_btc_adaptor also refuses when another take holds the offer's lot",
+              "lot" in str(e))
+    del bk2.btc_takes["stale"]
+    bk2.accept_btc_adaptor(r_ok["take_id"], take_ttl=300, now=t0 + 330,
+                           release_sig="dd" * 64)
+    bk2.update_btc_take(r_ok["take_id"], status="live")
+    bk2.update_btc_take(r_ok["take_id"], status="repaid", repay_txid="ee" * 32)
+    check("a live take moves forward into repaid and keeps holding its lot",
+          bk2.btc_take(r_ok["take_id"])["status"] == "repaid"
+          and bk2.btc_offer_lots_left("o1") == 0)
+    try:
+        bk2.update_btc_take(r_ok["take_id"], status="live")
+        check("a repaid take cannot be moved backwards to live", False)
+    except TakeMoved:
+        check("a repaid take cannot be moved backwards to live", True)
+
     print("\n== the deadlines a loan needs to be safe ==")
     ln = BC.loan_from_dict(loan_for(lender_x, borrower_x="dd" * 32,
                                     h_w="ee" * 32, borrower_prog="dd" * 20))

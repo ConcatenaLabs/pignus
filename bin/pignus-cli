@@ -78,6 +78,10 @@ from pignus import __version__ as PIGNUS_VERSION  # noqa: E402
 from pignus import atoms, compat, oracle as O    # noqa: E402
 from pignus import atoms as _atoms, units      # noqa: E402
 from pignus.btc_collateral import MIN_UPGRADE_FEE, MIN_ANCHOR_DEPTH   # noqa: E402
+# A take's lifecycle, named once for every tool that reads one: the statuses
+# whose principal went out (money in flight until the repayment's secret is
+# out), and every status a take passes through before it can be over.
+from pignus.book import PRINCIPAL_OUT, TAKE_ACTIVE   # noqa: E402
 from pignus import locktime_open as _pkg_locktime_open   # noqa: E402
 from pignus.node import Node                    # noqa: E402
 from pignus.openamp import PledgeError          # noqa: E402
@@ -3547,7 +3551,7 @@ def _disowned_offers(args, lender_x, written_off=()):
     # before the format that lets its loan be rebuilt (no payout programs),
     # is not something a person can be asked for again.
     in_flight = {t.get("btc_offer_id") for t in takes
-                 if t.get("status") in ("disbursed", "live", "claimed")
+                 if t.get("status") in PRINCIPAL_OUT
                  and not t.get("secret_t")
                  and t.get("take_id") not in set(written_off)
                  and (t.get("loan") or {}).get("borrower_prog")}
@@ -4306,10 +4310,11 @@ def cmd_btc_seize_sighash(args):
             print(f"could not fetch the take from the book: {e}", file=sys.stderr)
     if "take_auth" not in req:
         print("this request carries no borrower acceptance (`take_auth`), so "
-              "nothing shows the strike is the one the borrower agreed to. An "
-              "oracle should refuse it, and will unless its operator passes "
-              "--allow-unpinned-strike. Give --book so it can be fetched from "
-              "the take.", file=sys.stderr)
+              "nothing shows the strike is the one the borrower agreed to, and "
+              "nothing gives the borrower's own payout to look for a repayment "
+              "at. An oracle should refuse it, and one that checks Sequentia "
+              "will, whatever its operator passes. Give --book so it can be "
+              "fetched from the take.", file=sys.stderr)
     if not req["offer_sig"]:
         print("this ticket carries no lender-signed offer, so nothing pins the "
               "strike this asks an oracle to judge against. An oracle should "
@@ -4813,6 +4818,66 @@ def cmd_btc_offer_resign(args):
     return 0
 
 
+RESPONDER_UNFUNDED_SIGNED_TTL = 900
+RESPONDER_SIGNED_TTL = 6 * 3600
+
+
+def responder_funding_seen(btc_node, have, loan_obj):
+    """Whether THIS key's own Bitcoin node shows the pre-vault funded, in
+    three states: True (it holds this loan's collateral), False (the node
+    answered, and it does not), None (nothing to ask -- no node, no outpoint
+    on record, no loan to judge it against -- or the node did not answer).
+
+    The third is never the second. A node that timed out has said nothing
+    about the coin, and reading its silence as "no funding" is how a lot
+    this key signed a release against is handed to the next borrower."""
+    if btc_node is None or not have.get("prevault_txid") or loan_obj is None:
+        return None
+    from pignus.btc_collateral import collateral_state     # noqa: PLC0415
+    state, _why = collateral_state(btc_node, loan_obj, have["prevault_txid"],
+                                   int(have.get("prevault_vout", 0)),
+                                   min_conf=0)
+    return state
+
+
+def signed_lease_active(have, tk, now_ts, seq_now, funding_seen):
+    """Whether a take this key signed a release for still holds its lot.
+
+    The relay's word that a take is `expired` is a claim about Bitcoin --
+    "its funding never came" -- and the relay reaches that word from a node
+    of its own, which can miss an output for a moment. Believing it while
+    the collateral sits on chain would free a lot this key has already
+    signed away, and the next take of the offer would be signed too. So
+    `expired`, and a signed take past its unfunded window, are checked
+    against this key's own node (`funding_seen()`, see
+    `responder_funding_seen`), and only a node that ANSWERED "not there"
+    frees the lot: an unknown answer keeps it held, until the take's own
+    signed window or the principal's refund height ends it."""
+    if have.get("written_off"):
+        return False
+    st = str((tk or {}).get("status", ""))
+    if st in ("aborted", "refunded"):
+        return False
+    d_refund = int(((have.get("loan") or (tk or {}).get("loan") or {})
+                    .get("d_refund")) or 0)
+    if seq_now and d_refund and seq_now > d_refund:
+        return False
+    signed_at = int(have.get("signed_at") or (tk or {}).get("signed_at")
+                    or (tk or {}).get("created") or 0)
+    age = now_ts - signed_at if signed_at else 0
+    if age > RESPONDER_SIGNED_TTL:
+        return False
+    if st == "expired":
+        seen = funding_seen()
+        return True if seen is None else bool(seen)
+    if not signed_at or age <= RESPONDER_UNFUNDED_SIGNED_TTL:
+        return True
+    if (tk or {}).get("btc_funded"):
+        return True
+    seen = funding_seen()
+    return True if seen is None else bool(seen)
+
+
 def cmd_btc_respond(args):
     """LENDER responder: the lender's whole side of every open cross-chain loan.
 
@@ -5067,8 +5132,7 @@ def cmd_btc_respond(args):
             o = offers.get(tk.get("btc_offer_id")) or {}
             st = str(tk.get("status", ""))
             d_refund = int((tk.get("loan") or {}).get("d_refund") or 0)
-            if st not in ("requested", "reserved", "pending", "signed",
-                          "disbursed", "live"):
+            if st not in TAKE_ACTIVE:
                 ended.add(take_id)
             elif st in ("requested", "reserved") and (
                     str(o.get("status", "open")) != "open"
@@ -5110,30 +5174,48 @@ def cmd_btc_respond(args):
                       file=sys.stderr)
         return out
 
-    def lots_committed(offers, except_take=None):
-        """How many lots of each offer this responder has already put money
-        behind, counted from its OWN state file.
+    def _own_funding_seen(have, tk, offer):
+        loan_obj = None
+        if have.get("prevault_txid"):
+            try:
+                loan_obj = (loan_for(offer, tk or have, have) if offer
+                            else loan_from_dict(have["loan"]))
+            except Exception:                           # noqa: BLE001
+                return None
+        return responder_funding_seen(btc_node, have, loan_obj)
+
+    def _signed_lease_active(have, tk, offer, now_ts, seq_now):
+        return signed_lease_active(
+            have, tk, now_ts, seq_now,
+            lambda: _own_funding_seen(have, tk, offer))
+
+    def lots_committed(offers, except_take=None, include_signed=True):
+        """How many lots of each offer this responder has already committed,
+        counted from its OWN state file.
 
         `lots` is the one term that bounds a lender's total exposure, so the
-        count has to come from the one record a relay cannot edit. Enumerating
-        the relay's take list instead makes the cap the relay's to set: a take
-        it omits, prunes or never serves back is a lot this count does not see,
-        and the principal behind it is spent again.
-
-        `btc_offer_id` is written into the state the first time a take is
-        touched. A record from before that is counted through the relay's copy
-        as a fallback, which is worth less but is better than not counting it.
+        count has to come from the one record a relay cannot edit. When
+        `include_signed` is true (used by `sign_pass`), takes for which this
+        responder has already signed a release (`vault_txid`) count as well as
+        disbursed ones, so a second take never receives a release against a lot
+        whose borrower is currently funding or waiting for confirmations.
         """
         used = {}
+        now_ts = int(time.time())
+        seq_now = seq_height() if seq_node is not None else 0
         by_id = {tk["take_id"]: tk for _o, tk, _h in our_takes(offers)}
         for take_id, have in state.items():
             if take_id == except_take:
                 continue
-            if not (have.get("disbursement_txid") or have.get("disbursing")):
+            tk = by_id.get(take_id)
+            oid = have.get("btc_offer_id") or (tk or {}).get("btc_offer_id")
+            if not oid:
                 continue
-            oid = have.get("btc_offer_id") \
-                or (by_id.get(take_id) or {}).get("btc_offer_id")
-            if oid:
+            if have.get("disbursement_txid") or have.get("disbursing"):
+                used[oid] = used.get(oid, 0) + 1
+            elif include_signed and have.get("vault_txid") \
+                    and _signed_lease_active(have, tk, offers.get(oid),
+                                             now_ts, seq_now):
                 used[oid] = used.get(oid, 0) + 1
         return used
 
@@ -5302,7 +5384,9 @@ def cmd_btc_respond(args):
 
     def sign_pass(offers):
         n = 0
-        used = lots_committed(offers)
+        used = lots_committed(offers, include_signed=True)
+        now_ts = int(time.time())
+        seq_now = seq_height() if seq_node is not None else 0
         for offer, tk, have in our_takes(offers, status="pending"):
             if not have.get("t"):
                 refused(tk, "no secret recorded for it; it was reserved by "
@@ -5315,11 +5399,16 @@ def cmd_btc_respond(args):
                 refused(tk, f"terms: {e}")
                 continue
             # The lot cap, HERE and not only at disbursement: a release signed
-            # for a lot this key has already funded is a borrower who commits
+            # for a lot this key has already committed is a borrower who funds
             # collateral and waits until they abort.
+            oid = tk.get("btc_offer_id")
+            already_counted = bool(
+                have.get("vault_txid")
+                and not (have.get("disbursement_txid") or have.get("disbursing"))
+                and _signed_lease_active(have, tk, offer, now_ts, seq_now))
             lots = int(offer.get("lots", 1) or 1)
-            if used.get(tk.get("btc_offer_id"), 0) >= lots:
-                refused(tk, f"lots: offer {tk.get('btc_offer_id')} has already "
+            if used.get(oid, 0) - (1 if already_counted else 0) >= lots:
+                refused(tk, f"lots: offer {oid} has already "
                             f"funded all {lots} of its lots; not signing")
                 continue
             short = wallet_short(loan)
@@ -5394,6 +5483,8 @@ def cmd_btc_respond(args):
             # dropped one take after the principal was paid took with it the
             # only copy of what this key had agreed to.
             state.set(tk["take_id"], vault_txid=vault_txid,
+                      btc_offer_id=oid,
+                      signed_at=int(have.get("signed_at") or time.time()),
                       payment_hash=_sha256(t),
                       prevault_txid=pv_txid, prevault_vout=pv_vout,
                       upgrade_presig=presig,
@@ -5401,6 +5492,8 @@ def cmd_btc_respond(args):
                       take_auth=str(tk.get("take_auth") or ""),
                       reclaim_dest=str(tk.get("reclaim_dest") or ""),
                       reclaim_fee=int(tk.get("reclaim_fee", 3000) or 3000))
+            if not already_counted and oid:
+                used[oid] = used.get(oid, 0) + 1
             code, r = report(R.ADAPTOR_TAG, tk["take_id"], "/v1/btc/adaptor",
                              adaptor_point=A.point(t).hex(),
                              payment_hash=_sha256(t), adaptor_sig=sig.hex())
@@ -5429,7 +5522,7 @@ def cmd_btc_respond(args):
         if not (seq_node and btc_node):
             return 0
         n = 0
-        used = lots_committed(offers)
+        used = lots_committed(offers, include_signed=False)
         # Every take this responder signed a release for and has not yet paid.
         # `vault_txid` is written by sign_pass, so it is this key's own record
         # of having committed to the loan -- not a status a borrower can move.

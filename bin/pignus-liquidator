@@ -185,11 +185,13 @@ def main():
         ap.error("need --loans or --book")
     if not args.book and not args.oracle:
         ap.error("need --oracle when there is no --book to read prices from")
-    if args.fee_amount and not args.fee_asset:
+    if args.fee_amount is not None and not args.fee_asset:
         # Mirrors pignus-cli: an amount without an asset is an instruction this
         # tool cannot carry out, and quietly pricing its own fee instead is how
         # an operator's number disappears.
         ap.error("--fee-amount needs --fee-asset")
+    if args.fee_amount is not None and args.fee_amount <= 0:
+        ap.error("--fee-amount must be at least 1 atom")
     if not args.taker_spk and not args.taker_address:
         ap.error("need --taker-spk or --taker-address")
 
@@ -735,12 +737,14 @@ def main():
         nonlocal change_spk
         if not args.book:
             return
-        if change_spk is None:
+        if change_spk is None and not args.dry_run:
             from pignus.vault import wallet_payout
             change_spk = wallet_payout(node)[2]
-        L2.round_v2(node, args.book, taker_spk, change_spk, warned_v2, dry_run=args.dry_run,
-                    call_due=args.call_due,
-                    max_age=None if args.allow_stale else args.max_attestation_age)
+        L2.round_v2(node, args.book, taker_spk, change_spk or b"", warned_v2,
+                    dry_run=args.dry_run, call_due=args.call_due,
+                    max_age=None if args.allow_stale else args.max_attestation_age,
+                    min_profit=args.min_profit, fee_asset=fee_asset,
+                    fee_amount=args.fee_amount)
 
     while True:
         failed = False

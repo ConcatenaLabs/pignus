@@ -100,7 +100,7 @@ def single_record(node, book, terms, state, mtp, max_age=None):
                       f"{mtp}, and none older is newer than the vault's last; next round")
     why = None
     for a in usable:
-        if max_age and time.time() - a.time > max_age:
+        if max_age is not None and time.time() - a.time > max_age:
             why = f"the newest record past the median time is {int(time.time() - a.time)} s old"
             break
         att = {"price": a.price, "time": a.time, "beacon": a.beacon.hex(), "signature": a.signature.hex()}
@@ -131,7 +131,7 @@ def _verified(d, terms, key):
     return None
 
 
-def threshold_record(node, book, terms, state, mtp):
+def threshold_record(node, book, terms, state, mtp, max_age=None):
     """(record, beacons) for a threshold vault: the newest price record at
     least THRESHOLD of its oracles signed alike, newer than the vault's last
     and older than the chain's median time, and a live beacon coin for each
@@ -143,9 +143,13 @@ def threshold_record(node, book, terms, state, mtp):
                 by.setdefault((a.time, a.price), {})[key] = a
     if not by:
         return None, "no record of its oracles newer than the vault's last and past the chain's median time"
+    stale_why = None
     for (t, price), signed in sorted(by.items(), reverse=True):
         if len(signed) < terms.threshold:
             continue
+        if max_age is not None and time.time() - t > max_age:
+            stale_why = f"the newest shared record past the median time is {int(time.time() - t)} s old"
+            break
         slots, beacons = [None, None, None], []
         for i, key in enumerate(terms.oracles):
             if key not in signed or len(beacons) == terms.threshold:
@@ -160,11 +164,178 @@ def threshold_record(node, book, terms, state, mtp):
             beacons.append(bc)
         if len(beacons) == terms.threshold:
             return {"price": price, "time": t, "slots": slots}, beacons
-    return None, f"no record that {terms.threshold} of its oracles signed alike, with live beacons"
+    return None, (stale_why or f"no record that {terms.threshold} of its oracles signed alike, with live beacons")
+
+
+def fee_in_debt_atoms(node, terms, asset, atoms, by_vsize_kind=None):
+    """`atoms` of fee `asset`, restated in atoms of the vault's debt asset at
+    the node's published exchange rates, rounded up. With `by_vsize_kind`, the
+    debt-asset fee for a spend of that kind is a floor (a fee in a cheaper
+    asset is never counted as costing less than paying it in the debt). Raises
+    ValueError when either asset has no published rate: a fee that cannot be
+    priced is not a fee of zero."""
+    from . import fees as F
+    asset = str(asset).lower()
+    atoms = int(atoms)
+    if asset == terms.debt_asset:
+        return atoms
+    tbl = F.fee_table(node)
+    rates = tbl.get("rates") or {}
+    debt_rate = rates.get(terms.debt_asset)
+    fa_rate = rates.get(asset)
+    if not debt_rate or not fa_rate:
+        raise ValueError(f"the node publishes no fee rate to restate {atoms} atoms of "
+                         f"{asset[:8]}… into the debt asset {terms.debt_asset[:8]}…")
+    by_atoms = -(-atoms * int(fa_rate) // int(debt_rate))
+    by_vsize = (F.fee_atoms(debt_rate, V2.VSIZE[by_vsize_kind],
+                            tbl.get("feerate_rfa_per_kvb", F.DEFAULT_FEERATE_RFA_PER_KVB))
+                if by_vsize_kind else 0)
+    return max(by_atoms, by_vsize)
+
+
+def liquidation_economics(node, terms, plan, price, min_profit=0, fee_asset=None, fee_amount=None,
+                          extra_cost=0):
+    """Evaluate whether a planned version 2 liquidation clears `min_profit`.
+
+    Returns `(ok, fee_asset, fee_atoms, fee_in_debt, profit, reason)`.
+    Fails closed whenever the fee cannot be priced in debt-asset atoms or
+    `seized_value < repaid + fee_in_debt + extra_cost + min_profit`.
+    `extra_cost` is whatever else the liquidation costs, in debt-asset atoms:
+    the fees of the wallet sends that prepare its explicit coins.
+
+    `fee_atoms` is the fee the transaction must then carry: pass it to the
+    composer as its `fee_amount`, or the transaction is priced again later at
+    whatever the rate has moved to, and the judgement made here is of a
+    transaction nobody builds.
+    """
+    min_p = 0 if min_profit is None else int(min_profit)
+    repaid = int(plan["repaid"])
+    seized = int(plan["seized"])
+    extra = int(extra_cost or 0)
+    p = int(price)
+    if p <= 0 or not 0 <= terms.precision <= V2.MAX_PRECISION:
+        return False, None, None, None, None, "invalid attestation price or precision"
+    seized_val = V2.seized_value_atoms(terms, seized, p)
+    fa = (fee_asset or terms.debt_asset).lower()
+    fee_atoms = None
+    try:
+        if fee_amount is not None:
+            if not fee_asset:
+                return False, fa, None, None, None, "--fee-amount needs --fee-asset"
+            fee_atoms = int(fee_amount)
+            if fee_atoms <= 0:
+                return False, fa, None, None, None, "--fee-amount must be at least 1 atom"
+        else:
+            fee_atoms = V2.fee_for(node, fa, "liquidate")
+        fee_in_debt = fee_in_debt_atoms(node, terms, fa, fee_atoms,
+                                        by_vsize_kind="liquidate" if fee_amount is None else None)
+    except ValueError as e:
+        if fee_atoms is not None and "no fee rate" in str(e):
+            return False, fa, fee_atoms, None, None, str(e)
+        return False, fa, None, None, None, f"the fee for this exit cannot be priced: {e}"
+    except Exception as e:                              # noqa: BLE001
+        return False, fa, None, None, None, f"the fee for this exit cannot be priced: {e}"
+    if fee_in_debt is None or fee_in_debt <= 0:
+        return False, fa, fee_atoms, fee_in_debt, None, "the fee for this exit could not be priced"
+    profit = seized_val - repaid - fee_in_debt - extra
+    if seized_val < repaid + fee_in_debt + extra + min_p:
+        return (False, fa, fee_atoms, fee_in_debt, profit,
+                f"unprofitable: seizing {seized} worth {seized_val} pays {repaid} plus a "
+                f"{fee_in_debt}-atom fee" + (f" and {extra} atoms preparing coins" if extra else "")
+                + f" (profit {profit} is under --min-profit {min_p})")
+    return True, fa, fee_atoms, fee_in_debt, profit, ""
+
+
+def composed_economics(node, terms, spend, plan, price, taker_spk_hex, fee_asset, fee_atoms,
+                       min_profit=0, extra_cost=0):
+    """Judge the transaction actually composed, before it is signed: `(ok,
+    profit, reason)`.
+
+    The plan was judged at a fee; this reads the finished transaction's own
+    outputs -- the one explicit fee output, what is paid to the lender, what
+    comes to `taker_spk_hex` in the collateral asset -- and requires them to be
+    exactly what was judged, then prices the fee it really carries at the
+    node's rates now, with `extra_cost` (debt-asset atoms already spent
+    preparing coins) on top. Anything else is refused: a composer that
+    changed the fee, the seizure or the repayment after the decision is a
+    transaction nobody decided on."""
+    min_p = 0 if min_profit is None else int(min_profit)
+    fees, seized, paid = {}, 0, 0
+    for i, o in enumerate(spend.tx.vout):
+        spk = bytes(o.scriptPubKey).hex()
+        asset = bytes(o.nAsset.vchCommitment)[1:][::-1].hex()
+        amount = int(o.nValue.getAmount())
+        if not spk:
+            fees[asset] = fees.get(asset, 0) + amount
+            continue
+        if spk == taker_spk_hex and asset == terms.collateral_asset:
+            seized += amount
+        if i == 1 and spk == terms.lender_spk and asset == terms.debt_asset:
+            paid = amount
+    fa = str(fee_asset).lower()
+    if set(fees) != {fa} or fees[fa] != int(fee_atoms):
+        return False, None, (f"the composed transaction pays a fee of {fees}, not the "
+                             f"{fee_atoms} atoms of {fa[:8]}… the liquidation was judged at")
+    if seized != int(plan["seized"]):
+        return False, None, (f"the composed transaction gives this wallet {seized} atoms of "
+                             f"collateral, not the {plan['seized']} judged")
+    if paid != int(plan["repaid"]):
+        return False, None, (f"the composed transaction repays {paid}, not the {plan['repaid']} judged")
+    try:
+        fee_in_debt = fee_in_debt_atoms(node, terms, fa, fees[fa])
+    except Exception as e:                              # noqa: BLE001
+        return False, None, f"the composed transaction's fee cannot be priced now: {e}"
+    profit = V2.seized_value_atoms(terms, seized, int(price)) - paid - fee_in_debt - int(extra_cost or 0)
+    if profit < min_p:
+        return False, profit, (f"unprofitable as composed: profit {profit} after a {fee_in_debt}-atom fee"
+                               + (f" and {int(extra_cost)} atoms preparing coins" if extra_cost else "")
+                               + f" is under --min-profit {min_p}")
+    return True, profit, ""
+
+
+def _prep_guard(node, terms, plan, price, min_profit, fa, fa_atoms, spent):
+    """The check the wallet's coin selection makes before it signs or
+    broadcasts the transaction that prepares explicit coins: the liquidation,
+    with that transaction's fee added to what it costs, must still clear
+    `min_profit`. The fee it is handed is the one the funded preparing
+    transaction carries -- read off it, not estimated -- and is the fee then
+    paid (see `vault.prepare_explicit`). `spent` keeps the debt-asset total
+    of the preparing fees accepted so far, which is what the composed
+    transaction is judged with."""
+    def guard(asset, atoms, wants):
+        try:
+            cost = fee_in_debt_atoms(node, terms, asset, atoms)
+        except Exception as e:                          # noqa: BLE001
+            raise V2.V2Error(f"not preparing coins: their {atoms}-atom fee in {str(asset)[:8]}… "
+                             f"cannot be priced in the debt asset ({e})") from None
+        ok, *_, why = liquidation_economics(node, terms, plan, price, min_profit=min_profit,
+                                            fee_asset=fa, fee_amount=fa_atoms,
+                                            extra_cost=spent["cost"] + cost)
+        if not ok:
+            raise V2.V2Error(f"not preparing coins for {sorted(wants)}: with their fee {why}")
+        spent["cost"] += cost
+    return guard
+
+
+def _compose_checked(node, terms, plan, price, min_profit, fa, fa_atoms, taker_spk, compose):
+    """Compose with the judged fee, guarding every preparing transaction at
+    the fee it actually carries, and judge the composed transaction again
+    with those fees as its extra cost. Returns (spend, None) or (None,
+    why)."""
+    spent = {"cost": 0}
+    s = compose(fee_asset=fa, fee_amount=fa_atoms,
+                before_prepare=_prep_guard(node, terms, plan, price, min_profit, fa, fa_atoms, spent))
+    ok, profit, why = composed_economics(node, terms, s, plan, price, taker_spk.hex(), fa, fa_atoms,
+                                         min_profit=min_profit, extra_cost=spent["cost"])
+    if not ok:
+        return None, why
+    s.summary["profit"] = profit
+    s.summary["prepare_cost"] = spent["cost"]
+    return s, None
 
 
 def round_v2(node, book, taker_spk, change_spk, warned, dry_run=False, call_due=False, max_age=None,
-             approve=None):
+             approve=None, min_profit=0, fee_asset=None, fee_amount=None):
     """One pass over the book's live version 2 loans. Returns the txids it
     broadcast."""
     try:
@@ -190,7 +361,8 @@ def round_v2(node, book, taker_spk, change_spk, warned, dry_run=False, call_due=
                 continue
             if terms.is_threshold:
                 sent += _threshold_one(node, book, lid, terms, state, coin, mtp, taker_spk, change_spk,
-                                       warned, dry_run, call_due, approve)
+                                       warned, dry_run, call_due, approve, max_age=max_age,
+                                       min_profit=min_profit, fee_asset=fee_asset, fee_amount=fee_amount)
                 continue
             att, beacon = single_record(node, book, terms, state, mtp, max_age)
             if att is None:
@@ -206,11 +378,24 @@ def round_v2(node, book, taker_spk, change_spk, warned, dry_run=False, call_due=
                 _note(warned, lid, "a close returns a surplus to the borrower, whose payout script "
                                    "the book does not know (only its hash); waiting for its registration")
                 continue
-            if dry_run:
-                _note(warned, lid, f"would repay {plan['repaid']} and seize {plan['seized']}")
+            ok, fa, fa_atoms, fee_cost, profit, why = liquidation_economics(
+                node, terms, plan, att["price"], min_profit=min_profit,
+                fee_asset=fee_asset, fee_amount=fee_amount)
+            if not ok:
+                _note(warned, lid, why)
                 continue
-            s = V2.compose_liquidation(node, terms, state, coin, att, beacon, plan, taker_spk.hex(),
-                                       change_spk.hex(), matured=matured)
+            if dry_run:
+                _note(warned, lid, f"would repay {plan['repaid']} and seize {plan['seized']} "
+                                   f"(fee {fee_cost}, profit {profit})")
+                continue
+            s, why = _compose_checked(
+                node, terms, plan, att["price"], min_profit, fa, fa_atoms, taker_spk,
+                lambda **kw: V2.compose_liquidation(node, terms, state, coin, att, beacon, plan,
+                                                    taker_spk.hex(), change_spk.hex(),
+                                                    matured=matured, **kw))
+            if s is None:
+                _note(warned, lid, why)
+                continue
             a = V2.approval(s, V2.wallet_changes(node, s))
             if not V2.approval_ok(a) or (approve and not approve(a)):
                 _note(warned, lid, "refused at approval: " + json.dumps(a)[:300])
@@ -226,8 +411,8 @@ def round_v2(node, book, taker_spk, change_spk, warned, dry_run=False, call_due=
 
 
 def _threshold_one(node, book, lid, terms, state, coin, mtp, taker_spk, change_spk, warned, dry_run,
-                   call_due, approve):
-    rec, beacons = threshold_record(node, book, terms, state, mtp)
+                   call_due, approve, max_age=None, min_profit=0, fee_asset=None, fee_amount=None):
+    rec, beacons = threshold_record(node, book, terms, state, mtp, max_age=max_age)
     if rec is None:
         _note(warned, lid, f"{terms.oracle_label()}: {beacons}")
         return []
@@ -241,11 +426,24 @@ def _threshold_one(node, book, lid, terms, state, coin, mtp, taker_spk, change_s
         _note(warned, lid, "a close returns a surplus to the borrower, whose payout script the book "
                            "does not know (only its hash); waiting for its registration")
         return []
-    if dry_run:
-        _note(warned, lid, f"would repay {plan['repaid']} and seize {plan['seized']}")
+    ok, fa, fa_atoms, fee_cost, profit, why = liquidation_economics(
+        node, terms, plan, rec["price"], min_profit=min_profit,
+        fee_asset=fee_asset, fee_amount=fee_amount)
+    if not ok:
+        _note(warned, lid, why)
         return []
-    s = V2.compose_liquidation_threshold(node, terms, state, coin, rec, beacons, plan, taker_spk.hex(),
-                                         change_spk.hex(), matured=matured)
+    if dry_run:
+        _note(warned, lid, f"would repay {plan['repaid']} and seize {plan['seized']} "
+                           f"(fee {fee_cost}, profit {profit})")
+        return []
+    s, why = _compose_checked(
+        node, terms, plan, rec["price"], min_profit, fa, fa_atoms, taker_spk,
+        lambda **kw: V2.compose_liquidation_threshold(node, terms, state, coin, rec, beacons, plan,
+                                                      taker_spk.hex(), change_spk.hex(),
+                                                      matured=matured, **kw))
+    if s is None:
+        _note(warned, lid, why)
+        return []
     a = V2.approval(s, V2.wallet_changes(node, s))
     if not V2.approval_ok(a) or (approve and not approve(a)):
         _note(warned, lid, "refused at approval: " + json.dumps(a)[:300])

@@ -237,7 +237,8 @@ class V2Terms:
             bad.append("the ratios must satisfy 10000 <= BONUS_BP < LIQ_BP <= TARGET_BP")
         if not 0 <= self.precision <= MAX_PRECISION:
             bad.append("the precision is at most 18")
-        if self.maturity < LOCKTIME_THRESHOLD or self.recover_after < LOCKTIME_THRESHOLD:
+        if not (LOCKTIME_THRESHOLD <= self.maturity < 1 << 32
+                and LOCKTIME_THRESHOLD <= self.recover_after < 1 << 32):
             bad.append("MATURITY and RECOVER_AFTER are Unix times")
         if self.recover_after <= self.maturity:
             bad.append("RECOVER_AFTER must come after MATURITY")
@@ -306,14 +307,19 @@ class V2Offer:
     def offer_id(self):
         return hashlib.sha256(("pignus/offer v2:" + self.script_pubkey()).encode()).hexdigest()[:32]
 
-    def sanity_check(self):
+    def sanity_check(self, price=None):
         bad = list(self.terms.sanity_check())
-        if not 0 < self.lot <= self.debt:
+        if not 0 < self.lot <= self.debt < 1 << 64:
             bad.append("a lot is positive and its vault owes at least the lot")
-        if self.collateral <= 0:
+        if not 0 < self.collateral < 1 << 64:
             bad.append("a vault for one lot holds some collateral")
-        if self.expiry < LOCKTIME_THRESHOLD:
+        if not LOCKTIME_THRESHOLD <= self.expiry < 1 << 32:
             bad.append("EXPIRY is a Unix time")
+        if self.expiry > self.terms.maturity:
+            bad.append("EXPIRY cannot come after MATURITY")
+        if price is not None and not bad:
+            if int(price) <= 0 or not healthy(self.terms, self.collateral, self.debt, int(price)):
+                bad.append("one lot's collateral is already below LIQ_BP at this price")
         return bad
 
     def to_json(self):
@@ -356,6 +362,15 @@ def ratio_bp(terms, collateral, debt, price):
     if not debt:
         return None
     return int(collateral) * int(price) * 10000 // (int(debt) * 10 ** terms.precision)
+
+
+def seized_value_atoms(terms, seized, price):
+    """Conservative debt-asset value of `seized` collateral atoms at `price`,
+    rounded down."""
+    s, p = int(seized), int(price)
+    if s <= 0 or p <= 0 or not 0 <= terms.precision <= MAX_PRECISION:
+        return 0
+    return (s * p) // (10 ** terms.precision)
 
 
 def liquidation_plan(terms, collateral, debt, price, matured=False):
@@ -581,10 +596,11 @@ def _genesis(node):
     return node.getblockhash(0)
 
 
-def _wallet_coins(node, wants, fee_asset):
+def _wallet_coins(node, wants, fee_asset, before_prepare=None):
     from .vault import select_funding
     return [Coin(o.txid, o.vout, o.amount, o.asset, node.gettxout(o.txid, o.vout, True)["scriptPubKey"]["hex"])
-            for o in select_funding(node, wants, prep_fee_asset=fee_asset)]
+            for o in select_funding(node, wants, prep_fee_asset=fee_asset,
+                                    before_prepare=before_prepare)]
 
 
 def _change(m, coins, need, change_spk):
@@ -719,13 +735,18 @@ def compose_top_up(node, terms, state, vcoin, amount, change_spk, feerate=None):
 
 
 def compose_liquidation(node, terms, state, vcoin, att, beacon, plan, taker_spk, change_spk,
-                        matured=False, feerate=None):
+                        matured=False, feerate=None, fee_asset=None, fee_amount=None,
+                        before_prepare=None):
     """Liquidate under `att` (a format-2 record: price, time, beacon,
     signature) with `beacon` = (Coin, recreate witness stack) at input 1.
     Outputs: 0 the successor (or, closing, the borrower's surplus, or the
     seizure when nothing is left), 1 the lender, 2 the beacon, the seizure,
-    change, the fee in the debt asset. The lock time is the attestation's
-    time, which the chain's median time must have passed."""
+    change, the fee. The lock time is the attestation's time, which the
+    chain's median time must have passed. `fee_amount` fixes the fee in
+    atoms of `fee_asset` (a caller that has already judged the liquidation
+    at a fee passes that fee, so the transaction pays exactly what was
+    judged); `before_prepare` is handed to the wallet's coin selection (see
+    `vault.select_funding`)."""
     m, _ = _tf()
     debt, last = state
     t = int(att["time"])
@@ -735,9 +756,16 @@ def compose_liquidation(node, terms, state, vcoin, att, beacon, plan, taker_spk,
                       "the transaction could not be mined until it is")
     r, kept = int(plan["repaid"]), int(plan["kept"])
     check_liquidation(terms, vcoin.amount, state, t, int(att["price"]), r, kept, matured)
-    fee = fee_for(node, terms.debt_asset, "liquidate", feerate)
-    need = {terms.debt_asset: r + fee}
-    wallet = _wallet_coins(node, need, terms.debt_asset)
+    fa = (fee_asset or terms.debt_asset).lower()
+    if fee_amount is not None:
+        fee = int(fee_amount)
+        if fee <= 0:
+            raise V2Error("a fee is at least one atom")
+    else:
+        fee = fee_for(node, fa, "liquidate", feerate)
+    need = {terms.debt_asset: r}
+    need[fa] = need.get(fa, 0) + fee
+    wallet = _wallet_coins(node, need, fa, before_prepare=before_prepare)
     bcoin, bwit = beacon
     seized = vcoin.amount - kept
     closes = r >= debt
@@ -749,18 +777,19 @@ def compose_liquidation(node, terms, state, vcoin, att, beacon, plan, taker_spk,
     outs = [first, _out(m, r, terms.lender_spk, terms.debt_asset), bcoin.txout()]
     if seized and (kept or not closes):
         outs.append(_out(m, seized, taker_spk, terms.collateral_asset))
-    outs.append(_fee(m, fee, terms.debt_asset))
+    outs.append(_fee(m, fee, fa))
     s = _vault_spend(node, terms, state, vcoin, "liquidate",
                      liquidate_path(att, 1, matured), outs, wallet, need, change_spk,
                      locktime=t, extra=[bcoin], witnesses={1: bwit})
     s.summary = {"path": "call" if matured else "liquidate", "template": terms.vault_template(), "terms": terms,
                  "state": state, "next": None if closes else (debt - r, t), "paid": r, "seized": seized,
-                 "price": int(att["price"]), "fee": (fee, terms.debt_asset)}
+                 "price": int(att["price"]), "fee": (fee, fa)}
     return s
 
 
 def compose_liquidation_threshold(node, terms, state, vcoin, record, beacons, plan, taker_spk, change_spk,
-                                  matured=False, feerate=None):
+                                  matured=False, feerate=None, fee_asset=None, fee_amount=None,
+                                  before_prepare=None):
     """Liquidate a threshold vault under `record`: {"price", "time", "slots"},
     slots three entries in the vault's key order, each None or {"signature",
     "beacon"}, at least THRESHOLD of them given. `beacons` holds, for each
@@ -783,9 +812,16 @@ def compose_liquidation_threshold(node, terms, state, vcoin, record, beacons, pl
         raise V2Error("one live beacon coin per signature given")
     r, kept = int(plan["repaid"]), int(plan["kept"])
     check_liquidation(terms, vcoin.amount, state, t, int(record["price"]), r, kept, matured)
-    fee = fee_for(node, terms.debt_asset, "liquidate", feerate)
-    need = {terms.debt_asset: r + fee}
-    wallet = _wallet_coins(node, need, terms.debt_asset)
+    fa = (fee_asset or terms.debt_asset).lower()
+    if fee_amount is not None:
+        fee = int(fee_amount)
+        if fee <= 0:
+            raise V2Error("a fee is at least one atom")
+    else:
+        fee = fee_for(node, fa, "liquidate", feerate)
+    need = {terms.debt_asset: r}
+    need[fa] = need.get(fa, 0) + fee
+    wallet = _wallet_coins(node, need, fa, before_prepare=before_prepare)
     seized = vcoin.amount - kept
     closes = r >= debt
     if closes:
@@ -797,7 +833,7 @@ def compose_liquidation_threshold(node, terms, state, vcoin, record, beacons, pl
     if seized and (kept or not closes):
         fillers.append(_out(m, seized, taker_spk, terms.collateral_asset))
     fillers += _change(m, wallet, need, change_spk)
-    fillers.append(_fee(m, fee, terms.debt_asset))
+    fillers.append(_fee(m, fee, fa))
     outs = [first, _out(m, r, terms.lender_spk, terms.debt_asset)]
     slots = [None, None, None]
     for j, (i, (bcoin, _wit)) in enumerate(zip(given, beacons), start=1):
@@ -823,7 +859,7 @@ def compose_liquidation_threshold(node, terms, state, vcoin, record, beacons, pl
     s.summary = {"path": "call" if matured else "liquidate", "template": terms.vault_template(), "terms": terms,
                  "state": state, "next": None if closes else (debt - r, t), "paid": r, "seized": seized,
                  "price": int(record["price"]), "signers": [terms.oracles[i] for i in given],
-                 "fee": (fee, terms.debt_asset)}
+                 "fee": (fee, fa)}
     return s
 
 

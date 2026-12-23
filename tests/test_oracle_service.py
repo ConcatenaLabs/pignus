@@ -655,9 +655,10 @@ def main():
             """A seizure request for a loan on this oracle, with `over`
             changed. Every field is written by `seize_request`, including the
             sighash rebuilt from these very terms, so a refusal is for the
-            property changed and nothing else. No lender-signed offer: the
-            checks below pass --allow-unpinned-strike, which is what an
-            operator co-signing a loan arranged by hand is claiming."""
+            property changed and nothing else. No lender-signed offer and no
+            book or node: the checks below pass --allow-unpinned-strike and
+            --allow-unlisted, which is what an operator co-signing a loan
+            arranged by hand is claiming."""
             loan = BC.loan_from_dict({**seize_base, **over})
             req = BC.seize_request(loan, "aa" * 32, 0,
                                    b"\x00\x14" + b"\xee" * 20, 1000)
@@ -668,7 +669,8 @@ def main():
 
         def seize(rp, *extra):
             return run_oracle(cfg_path, "--sign-seize", "--request", rp,
-                              "--allow-unpinned-strike", *extra)
+                              "--allow-unpinned-strike", "--allow-unlisted",
+                              *extra)
 
         # A bare sighash is 32 bytes somebody else computed. This key also
         # signs format-2 price attestations, whose signed message is a 32-byte
@@ -709,6 +711,12 @@ def main():
         r = run_oracle(cfg_path, "--sign-seize", "--request", rp)
         check("a request with no lender-signed offer needs the operator's "
               "--allow-unpinned-strike", r.returncode != 0, r.stderr[-200:])
+        r = run_oracle(cfg_path, "--sign-seize", "--request", rp,
+                       "--allow-unpinned-strike")
+        check("vouching for the strike does not waive checking for a "
+              "repayment: with neither rpc nor book it is still refused",
+              r.returncode != 0 and "neither `rpc` nor `book`" in r.stderr,
+              r.stderr[-240:])
         rp, req = request()
         r = seize(rp)
         check("a genuine seizure is co-signed", r.returncode == 0,
@@ -736,7 +744,7 @@ def main():
             rp = os.path.join(work, f"seize-{who.replace(' ', '-')}.json")
             json.dump(req, open(rp, "w"))
             r = run_oracle(cfg_path, "--sign-seize", "--request", rp,
-                           "--allow-unpinned-strike")
+                           "--allow-unpinned-strike", "--allow-unlisted")
             named = "this oracle's key is" in r.stderr
             if refused_for_key:
                 check("a request naming another oracle's key is refused",
@@ -799,9 +807,544 @@ def main():
     test_log_rotation()
     test_a_seizure_is_findable_however_old()
     test_documented_configs_start()
+    test_seize_refuses_repaid_loan()
     test_frozen_feed()
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
+
+
+def test_seize_refuses_repaid_loan():
+    """An oracle must never co-sign a native-BTC seizure after the borrower has
+    repaid on Sequentia -- whether the repayment sits unspent in the mempool or
+    UTXO set, or has already been claimed by the lender revealing the payment
+    preimage while the borrower waits for Bitcoin anchor confirmations."""
+    import hashlib
+    from pignus import adaptor as A
+    from pignus import btc_collateral as BC
+    from pignus import btc_relay as R
+
+    print("\na seizure is refused once Sequentia shows the loan is repaid or claimed")
+    work = tempfile.mkdtemp(prefix="pignus-oracle-repay-")
+    fport, oport, bport, sport = free_port(), free_port(), free_port(), free_port()
+    feed = ThreadingHTTPServer(("127.0.0.1", fport), Feed)
+    threading.Thread(target=feed.serve_forever, daemon=True).start()
+
+    seq_state = {
+        "tip": 100_000,
+        "mempool": {},     # txid -> tx dict
+        "blocks": [],      # [{"hash", "height", "tx": [...]}]
+    }
+
+    def _all_seq_txs():
+        for b in seq_state["blocks"]:
+            for tx in b["tx"]:
+                yield tx, b
+        for tx in seq_state["mempool"].values():
+            yield tx, None
+
+    def _unspent_seq():
+        spent = {(vin["txid"], int(vin["vout"]))
+                 for tx, _ in _all_seq_txs() for vin in tx.get("vin", [])}
+        out = {}
+        for tx, b in _all_seq_txs():
+            for o in tx.get("vout", []):
+                key = (tx["txid"], int(o["n"]))
+                if key not in spent:
+                    out[key] = (o, b)
+        return out
+
+    class StubSeqNode(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            m, p = req["method"], req.get("params") or []
+            res, err = None, None
+            if m == "getblockcount":
+                res = seq_state["tip"]
+            elif m == "gettxout":
+                hit = _unspent_seq().get((p[0], int(p[1])))
+                if hit is None:
+                    res = None
+                else:
+                    o, b = hit
+                    conf = 0 if b is None else (seq_state["tip"] - b["height"] + 1)
+                    res = {"value": o["value"], "asset": o["asset"],
+                           "scriptPubKey": o["scriptPubKey"],
+                           "confirmations": conf}
+            elif m == "getdescriptorinfo":
+                res = {"descriptor": p[0]}
+            elif m == "scantxoutset":
+                descs = p[1] if len(p) > 1 else []
+                want_spks = set()
+                for d in descs:
+                    if d.startswith("raw(") and ")" in d:
+                        want_spks.add(d[4:d.index(")")].lower())
+                unspents = []
+                for (txid, vout), (o, b) in _unspent_seq().items():
+                    if b is None:
+                        continue
+                    spk = o["scriptPubKey"]["hex"].lower()
+                    if not want_spks or spk in want_spks:
+                        unspents.append({
+                            "txid": txid, "vout": vout, "scriptPubKey": spk,
+                            "amount": o["value"], "asset": o["asset"],
+                            "height": b["height"]})
+                res = {"success": True, "height": seq_state["tip"],
+                       "unspents": unspents}
+            elif m == "getrawmempool":
+                res = list(seq_state["mempool"])
+            elif m == "getrawtransaction":
+                tx = seq_state["mempool"].get(p[0])
+                if tx is not None:
+                    res = tx
+                else:
+                    err = {"code": -5, "message": "No such mempool transaction"}
+            elif m == "getblockhash":
+                h = int(p[0])
+                hit = next((b for b in seq_state["blocks"] if b["height"] == h), None)
+                res = hit["hash"] if hit else ("%064x" % h)
+            elif m == "getblock":
+                bh = p[0]
+                hit = next((b for b in seq_state["blocks"] if b["hash"] == bh), None)
+                if hit is not None:
+                    res = dict(hit)
+                    if res.get("height", 0) > 0 and "previousblockhash" not in res:
+                        ph = res["height"] - 1
+                        prev_hit = next((b for b in seq_state["blocks"] if b["height"] == ph), None)
+                        res["previousblockhash"] = prev_hit["hash"] if prev_hit else ("%064x" % ph)
+                else:
+                    try:
+                        h = int(bh, 16)
+                    except ValueError:
+                        h = 0
+                    res = {"hash": bh, "height": h, "tx": []}
+                    if h > 0:
+                        prev_hit = next((b for b in seq_state["blocks"] if b["height"] == h - 1), None)
+                        res["previousblockhash"] = prev_hit["hash"] if prev_hit else ("%064x" % (h - 1))
+            else:
+                err = {"code": -32601, "message": m}
+            raw = json.dumps({"result": res, "error": err, "id": req.get("id")}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    seq_srv = ThreadingHTTPServer(("127.0.0.1", sport), StubSeqNode)
+    threading.Thread(target=seq_srv.serve_forever, daemon=True).start()
+    seq_url = f"http://127.0.0.1:{sport}"
+    book_url = f"http://127.0.0.1:{bport}"
+
+    ocfg_path = os.path.join(work, "oracle.json")
+    json.dump({
+        "keyfile": os.path.join(work, "oracle.key"),
+        "logfile": os.path.join(work, "att.log"),
+        "listen": f"127.0.0.1:{oport}",
+        "interval": 1, "price_scale": 100_000, "max_jump": 0, "flat_rounds": 0,
+        "markets": ["GOLD/USDX"], "precisions": {"GOLD": 8, "USDX": 2},
+        "source": {"type": "http_bulk", "url": f"http://127.0.0.1:{fport}/prices",
+                   "timeout": 5, "max_age": 300, "feed_max_age": 300},
+    }, open(ocfg_path, "w"))
+
+    bcfg_path = os.path.join(work, "pignusd.json")
+    json.dump({
+        "listen": f"127.0.0.1:{bport}",
+        "book": os.path.join(work, "book.json"),
+        "oracle": "", "registry": "", "markets": [], "poll": 3600,
+        "back_scan_cap": 20,
+        "rpc": {"url": seq_url},
+    }, open(bcfg_path, "w"))
+
+    oproc = bproc = None
+    olog = open(os.path.join(work, "oracle.log"), "w")
+    blog = open(os.path.join(work, "pignusd.log"), "w")
+
+    def post_book(path, body):
+        req = urllib.request.Request(
+            book_url + path, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    try:
+        oproc = subprocess.Popen(
+            [sys.executable, os.path.join(REPO, "bin", "pignus-oracle"),
+             "--config", ocfg_path], stdout=olog, stderr=subprocess.STDOUT)
+        bproc = subprocess.Popen(
+            [sys.executable, os.path.join(REPO, "bin", "pignusd"),
+             "--config", bcfg_path], stdout=blog, stderr=subprocess.STDOUT)
+        ox = None
+        for _ in range(80):
+            try:
+                _, pbody = get(f"http://127.0.0.1:{oport}/v1/pubkey")
+                _, gbody = get(f"http://127.0.0.1:{oport}/v1/attestation/GOLD_USDX")
+                st_b, _ = get(book_url + "/healthz")
+                if pbody.get("oracle_x") and gbody.get("price") and st_b == 200:
+                    ox = pbody["oracle_x"]
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        if ox is None:
+            check("oracle and relay started for repayment guard checks", False)
+            return
+
+        lsec = A.new_secret()
+        bsec = A.new_secret()
+        lender_x = A.xonly_pubkey(lsec).hex()
+        borrower_x = A.xonly_pubkey(bsec).hex()
+        w_sec = A.new_secret()
+        h_w = hashlib.sha256(w_sec).hexdigest()
+        t_sec = A.new_secret()
+        phash, apoint = hashlib.sha256(t_sec).hexdigest(), A.point(t_sec).hex()
+        debt_asset = "11" * 32
+        debt_atoms = 10_500_000_000
+
+        # GOLD/USDX is attested at 300, so strike=400 is underwater by price.
+        offer_loan = {
+            "btc_amount": 100_000, "lender_x": lender_x, "oracle_x": ox,
+            "recover_after": 204_600, "debt_asset": debt_asset,
+            "debt": debt_atoms, "principal": 10_000_000_000,
+            "repay_deadline": 143_200, "abort_after": 200_300,
+            "upgrade_fee": 10_000, "d_refund": 100_720,
+            "lender_prog": "cc" * 20, "lender_ver": 0,
+            "market": "GOLD/USDX", "strike": 400, "price_scale": 100_000}
+        offer_sig = R.sign_offer(lsec, offer_loan, "GOLD/USDX", 2)
+        c_off, off = post_book("/v1/btc/offers", {
+            "loan": offer_loan, "lots": 2, "market": "GOLD/USDX",
+            "offer_sig": offer_sig})
+        check("offer published on relay", c_off == 200, str(off))
+        oid = off["btc_offer_id"]
+
+        ptxid, pvout = "77" * 32, 0
+        dest = "0014" + "44" * 20
+        take_auth = R.sign_take(
+            bsec, btc_offer_id=oid, borrower_x=borrower_x, h_w=h_w,
+            borrower_prog="dd" * 20, borrower_ver=0,
+            prevault_txid=ptxid, prevault_vout=pvout)
+        ln0 = BC.loan_from_dict(dict(offer_loan, borrower_x=borrower_x,
+                                     h_w=h_w, borrower_prog="dd" * 20,
+                                     borrower_ver=0))
+        c_tk, tk = post_book("/v1/btc/take", {
+            "btc_offer_id": oid, "borrower_x": borrower_x,
+            "borrower_seq_spk": "0014" + "dd" * 20,
+            "borrower_prog": "dd" * 20, "borrower_ver": 0,
+            "h_w": h_w, "w_seq": 0,
+            "prevault_txid": ptxid, "prevault_vout": pvout,
+            "prevault_value": str(ln0.prevault_value()),
+            "reclaim_dest": dest, "reclaim_fee": 3000,
+            "take_auth": take_auth})
+        check("take accepted on relay", c_tk == 200, str(tk))
+        tid = tk["take_id"]
+        post_book("/v1/btc/hash", {
+            "take_id": tid, "payment_hash": phash, "adaptor_point": apoint,
+            "auth": R.sign_report(lsec, R.HASH_TAG, tid,
+                                  payment_hash=phash, adaptor_point=apoint)})
+        ln = BC.loan_from_dict(dict(BC.loan_to_dict(ln0),
+                                    payment_hash=phash, adaptor_point=apoint))
+        vtxid = BC.upgrade_tx(ln, ptxid, pvout).txid()
+        post_book("/v1/btc/presig", {
+            "take_id": tid,
+            "upgrade_presig": BC.presign_upgrade(ln, ptxid, pvout, bsec).hex()})
+        asig = A.sign(lsec, BC.sighash_for(
+            ln, BC.reclaim_tx(ln, vtxid, 0, bytes.fromhex(dest), 3000),
+            "reclaim")).hex()
+        post_book("/v1/btc/adaptor", {
+            "take_id": tid, "adaptor_point": apoint, "payment_hash": phash,
+            "adaptor_sig": asig,
+            "auth": R.sign_report(lsec, R.ADAPTOR_TAG, tid,
+                                  adaptor_point=apoint, payment_hash=phash,
+                                  adaptor_sig=asig)})
+
+        req = BC.seize_request(ln, vtxid, 0, b"\x00\x14" + b"\xee" * 20, 1000)
+        req["offer_sig"], req["offer_lots"] = offer_sig, 2
+        req["take_auth"] = take_auth
+        req["prevault_txid"], req["prevault_vout"] = ptxid, pvout
+        rp = os.path.join(work, "seize-pinned.json")
+        json.dump(req, open(rp, "w"))
+
+        # 1. Fail-closed when an offer-pinned seizure gives neither book nor rpc.
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp)
+        check("an offer-pinned seizure with neither --book nor --rpc is refused",
+              r.returncode != 0 and "neither `rpc` nor `book`" in r.stderr,
+              r.stderr[-240:])
+
+        # 2. Take is `signed` (not yet `live`) on the book -> refused.
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url)
+        check("a take that is signed rather than live cannot be seized",
+              r.returncode != 0 and "not live" in r.stderr, r.stderr[-240:])
+
+        # Advance take to `live`.
+        post_book("/v1/btc/upgraded", {
+            "take_id": tid, "upgrade_txid": vtxid,
+            "auth": R.sign_report(lsec, R.UPGRADED_TAG, tid, txid=vtxid)})
+
+        # 3. Truly live and unpaid on both book and Sequentia RPC -> co-signed.
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url, "--rpc", seq_url)
+        check("a live, unpaid loan passes both book and Sequentia RPC checks",
+              r.returncode == 0, r.stderr[-240:])
+
+        # 4. Negative controls: dust at repayment_spk or an expired REFUND spend
+        # (no preimage in witness) must NOT block a legitimate seizure.
+        repay_spk = ln.repayment_spk().hex()
+        dust_tx = {"txid": "81" * 32, "vin": [],
+                   "vout": [{"n": 0, "value": (debt_atoms - 1) / 1e8,
+                             "asset": debt_asset,
+                             "scriptPubKey": {"hex": repay_spk}}]}
+        refunded_repay = {"txid": "82" * 32, "vin": [],
+                          "vout": [{"n": 0, "value": debt_atoms / 1e8,
+                                    "asset": debt_asset,
+                                    "scriptPubKey": {"hex": repay_spk}}]}
+        refund_spend = {"txid": "83" * 32,
+                        "vin": [{"txid": "82" * 32, "vout": 0,
+                                 "txinwitness": ["deadbeef", "c0" + "11" * 32]}],
+                        "vout": [{"n": 0, "value": debt_atoms / 1e8,
+                                  "asset": debt_asset,
+                                  "scriptPubKey": {"hex": "0014" + "dd" * 20}}]}
+        seq_state["tip"] += 1
+        seq_state["blocks"].append({
+            "hash": "%064x" % seq_state["tip"], "height": seq_state["tip"],
+            "tx": [dust_tx, refunded_repay, refund_spend]})
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url, "--rpc", seq_url)
+        check("wrong-amount dust and a refunded repayment without the preimage "
+              "do not block a genuine seizure",
+              r.returncode == 0, r.stderr[-240:])
+
+        # 4b. The BORROWER publishes an offer of their own, under a lender key
+        # of their own, whose `loan` carries this loan's payment hash and
+        # commitment -- and takes it, leaving the take at `requested` for
+        # ever. Matched on the borrower's key and a hash anyone can copy, that
+        # take used to read as this loan's, and "not live" held off every
+        # seizure of it.
+        asec = A.new_secret()
+        a_x = A.xonly_pubkey(asec).hex()
+        bait = dict(offer_loan, lender_x=a_x, lender_prog="ab" * 20,
+                    payment_hash=phash, h_w=h_w, borrower_x=borrower_x)
+        bait_sig = R.sign_offer(asec, bait, "GOLD/USDX", 1)
+        c_bo, bo = post_book("/v1/btc/offers", {
+            "loan": bait, "lots": 1, "market": "GOLD/USDX",
+            "offer_sig": bait_sig})
+        check("the borrower's own offer is listed", c_bo == 200, str(bo))
+        check("without the payment hash or commitment its signature does not "
+              "cover", "payment_hash" not in bo.get("loan", {})
+              and "h_w" not in bo.get("loan", {}), str(bo.get("loan"))[:200])
+        h_w2 = hashlib.sha256(A.new_secret()).hexdigest()
+        bptx = "79" * 32
+        bln = BC.loan_from_dict(dict(bo["loan"], borrower_x=borrower_x, h_w=h_w2,
+                                     borrower_prog="dd" * 20, borrower_ver=0))
+        c_bt, bt = post_book("/v1/btc/take", {
+            "btc_offer_id": bo["btc_offer_id"], "borrower_x": borrower_x,
+            "borrower_seq_spk": "0014" + "dd" * 20,
+            "borrower_prog": "dd" * 20, "borrower_ver": 0,
+            "h_w": h_w2, "w_seq": 0, "prevault_txid": bptx, "prevault_vout": 0,
+            "prevault_value": str(bln.prevault_value()),
+            "reclaim_dest": dest, "reclaim_fee": 3000,
+            "take_auth": R.sign_take(
+                bsec, btc_offer_id=bo["btc_offer_id"], borrower_x=borrower_x,
+                h_w=h_w2, borrower_prog="dd" * 20, borrower_ver=0,
+                prevault_txid=bptx, prevault_vout=0)})
+        check("and taken by the same borrower, parked at `requested`",
+              c_bt == 200 and bt.get("status") == "requested", str(bt)[:200])
+        c_bh, _ = post_book("/v1/btc/hash", {
+            "take_id": bt["take_id"], "payment_hash": phash,
+            "adaptor_point": apoint,
+            "auth": R.sign_report(asec, R.HASH_TAG, bt["take_id"],
+                                  payment_hash=phash, adaptor_point=apoint)})
+        check("the real loan's hash cannot be reported onto it either",
+              c_bh != 200, str(c_bh))
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url, "--rpc", seq_url)
+        check("a borrower's spoofed take does not hold off the seizure of the "
+              "real, live, unpaid loan", r.returncode == 0, r.stderr[-240:])
+
+        # 5. Unreachable Sequentia RPC fails closed.
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--rpc", "http://127.0.0.1:1", "--allow-unlisted")
+        check("an unreachable Sequentia --rpc fails closed",
+              r.returncode != 0 and "could not be checked" in r.stderr,
+              r.stderr[-240:])
+
+        # 6. POST /v1/btc/repaid rejects a fabricated outpoint (400) and records
+        # a genuine 0-conf repayment so `--book` alone blocks SEIZE.
+        fake_txid = "84" * 32
+        c_fake, r_fake = post_book("/v1/btc/repaid", {
+            "take_id": tid, "txid": fake_txid, "vout": 0,
+            "auth": R.sign_report(bsec, R.REPAID_TAG, tid,
+                                  txid=fake_txid, vout=0)})
+        check("POST /v1/btc/repaid rejects an outpoint not holding the repayment",
+              c_fake == 400 and "repayment" in r_fake.get("error", ""),
+              f"{c_fake} {r_fake}")
+
+        repay_txid = "85" * 32
+        repay_tx = {"txid": repay_txid, "vin": [],
+                    "vout": [{"n": 0, "value": debt_atoms / 1e8,
+                              "asset": debt_asset,
+                              "scriptPubKey": {"hex": repay_spk}}]}
+        seq_state["mempool"][repay_txid] = repay_tx
+
+        # Direct `--rpc` blocks SEIZE on 0-conf mempool repayment even BEFORE
+        # the borrower reports `/v1/btc/repaid`!
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--rpc", seq_url, "--allow-unlisted")
+        check("direct Sequentia --rpc blocks SEIZE as soon as an unconfirmed "
+              "repayment enters the mempool",
+              r.returncode != 0 and repay_txid in r.stderr, r.stderr[-240:])
+
+        c_rep, _ = post_book("/v1/btc/repaid", {
+            "take_id": tid, "txid": repay_txid, "vout": 0,
+            "auth": R.sign_report(bsec, R.REPAID_TAG, tid,
+                                  txid=repay_txid, vout=0)})
+        check("POST /v1/btc/repaid accepts a verified mempool repayment",
+              c_rep == 200)
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url)
+        check("the relay's recorded repayment blocks SEIZE via --book alone",
+              r.returncode != 0 and "repayment" in r.stderr, r.stderr[-240:])
+
+        # If an unconfirmed 0-conf repayment vanishes from the mempool (RBF
+        # cancellation), the relay clears the unconfirmed hint so a borrower
+        # cannot permanently block SEIZE without actually paying.
+        seq_state["mempool"].pop(repay_txid, None)
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url, "--rpc", seq_url)
+        check("a dropped 0-conf repayment clears and does not permanently brick SEIZE",
+              r.returncode == 0, r.stderr[-240:])
+
+        # Confirm the repayment in a Sequentia block (no borrower report needed).
+        seq_state["tip"] += 1
+        seq_state["blocks"].append({
+            "hash": "%064x" % seq_state["tip"], "height": seq_state["tip"],
+            "tx": [repay_tx]})
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--rpc", seq_url, "--allow-unlisted")
+        check("direct Sequentia --rpc finds a confirmed unspent repayment via "
+              "scantxoutset with no borrower report",
+              r.returncode != 0 and repay_txid in r.stderr, r.stderr[-240:])
+
+        # The borrower's payout is in no Bitcoin script, so a request can name
+        # any program there with the sighash unchanged. With no lender-signed
+        # offer (--allow-unpinned-strike), nothing upstream checked it: a
+        # wrong one pointed the repayment check at an address nobody paid,
+        # and an omitted one skipped the address checks entirely.
+        def unpinned(**loan_over):
+            q = dict(req, offer_sig="", loan=dict(req["loan"], **loan_over))
+            q["sighash"] = BC.seize_sighash(
+                BC.loan_from_dict(q["loan"]), vtxid, 0,
+                b"\x00\x14" + b"\xee" * 20, 1000).hex()
+            path = os.path.join(work, f"seize-unpinned-{len(loan_over)}-"
+                                      f"{loan_over.get('borrower_prog', 'x')[:4]}.json")
+            json.dump(q, open(path, "w"))
+            return run_oracle(ocfg_path, "--sign-seize", "--request", path,
+                              "--rpc", seq_url, "--allow-unlisted",
+                              "--allow-unpinned-strike")
+
+        r = unpinned()
+        check("an unpinned request is still read at the address the borrower "
+              "signed, and the repayment there refuses it",
+              r.returncode != 0 and repay_txid in r.stderr, r.stderr[-240:])
+        r = unpinned(borrower_prog="ab" * 20)
+        check("a borrower_prog the lender substituted is refused, not checked "
+              "at an address nobody paid",
+              r.returncode != 0 and "cannot be derived" in r.stderr,
+              r.stderr[-240:])
+        r = unpinned(borrower_prog="")
+        check("and an omitted one is refused rather than skipping the check",
+              r.returncode != 0 and "cannot be derived" in r.stderr,
+              r.stderr[-240:])
+        q = dict(req, offer_sig="", take_auth="")
+        path = os.path.join(work, "seize-unpinned-noauth.json")
+        json.dump(q, open(path, "w"))
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", path,
+                       "--rpc", seq_url, "--allow-unlisted",
+                       "--allow-unpinned-strike")
+        check("and so is one with no borrower acceptance to read it from",
+              r.returncode != 0 and "cannot be derived" in r.stderr,
+              r.stderr[-240:])
+
+        # Now the lender claims the repayment on Sequentia (spending the UTXO
+        # and revealing `t` in the witness) while omitting POST /v1/btc/claimed
+        # during the 2-BTC-block MIN_ANCHOR_DEPTH wait!
+        claim_txid = "86" * 32
+        claim_tx = {
+            "txid": claim_txid,
+            "vin": [{"txid": repay_txid, "vout": 0,
+                     "txinwitness": [t_sec.hex(), "20" * 32, "c0" + "33" * 32]}],
+            "vout": [{"n": 0, "value": debt_atoms / 1e8, "asset": debt_asset,
+                      "scriptPubKey": {"hex": "0014" + "cc" * 20}}]}
+        seq_state["mempool"][claim_txid] = claim_tx
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--rpc", seq_url, "--allow-unlisted")
+        check("direct Sequentia --rpc blocks SEIZE when the lender's CLAIM is "
+              "in the mempool (even with no /v1/btc/claimed report)",
+              r.returncode != 0 and "already claimed" in r.stderr
+              and claim_txid in r.stderr, r.stderr[-240:])
+
+        seq_state["mempool"].pop(claim_txid, None)
+        seq_state["tip"] += 1
+        seq_state["blocks"].append({
+            "hash": "%064x" % seq_state["tip"], "height": seq_state["tip"],
+            "tx": [claim_tx]})
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--rpc", seq_url, "--allow-unlisted")
+        check("direct Sequentia --rpc blocks SEIZE after the lender's CLAIM "
+              "confirms and spends the repayment UTXO during MIN_ANCHOR_DEPTH",
+              r.returncode != 0 and "already claimed" in r.stderr
+              and claim_txid in r.stderr, r.stderr[-240:])
+
+        # And pignusd's own on-chain repayment watcher (`GET /v1/btc/takes?oracle_x=`)
+        # detects the confirmed CLAIM with zero HTTP reports from either party,
+        # blocking `--book`-only oracle seizure and serving `secret_t`!
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url)
+        _, tk_after = get(f"{book_url}/v1/btc/take/{tid}")
+        check("pignusd syncs the on-chain CLAIM without lender/borrower HTTP "
+              "reports, blocking --book SEIZE and publishing secret_t",
+              r.returncode != 0 and "repayment" in r.stderr
+              and tk_after.get("status") == "claimed"
+              and tk_after.get("secret_t") == t_sec.hex(),
+              f"{r.stderr[-200:]} | {tk_after}")
+
+        # Finally, verify a 33-byte odd-length preimage `t33` (which satisfies
+        # `OP_SHA256 <h> OP_EQUALVERIFY`) is also caught by `repayment_on_chain`.
+        t33 = b"\x42" * 33
+        ph33 = hashlib.sha256(t33).hexdigest()
+        ln33 = BC.loan_from_dict(dict(BC.loan_to_dict(ln0),
+                                      payment_hash=ph33,
+                                      h_w=hashlib.sha256(b"\x99" * 32).hexdigest()))
+        seq_state["tip"] += 1
+        seq_state["blocks"].append({
+            "hash": "%064x" % seq_state["tip"], "height": seq_state["tip"],
+            "tx": [{"txid": "87" * 32,
+                    "vin": [{"txid": "88" * 32, "vout": 0,
+                             "txinwitness": [t33.hex(), "20" * 32]}],
+                    "vout": []}]})
+        from pignus.node import Node as _RpcNode
+        found33 = BC.repayment_on_chain(_RpcNode(url=seq_url), ln33,
+                                        scan_depth=10)
+        check("an odd-length (33-byte) CLAIM preimage is also detected on chain",
+              found33 is not None and found33["state"] == "claimed"
+              and found33["secret_t"] == t33.hex(), str(found33))
+    finally:
+        for p in (oproc, bproc):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        olog.close()
+        blog.close()
+        feed.shutdown()
+        seq_srv.shutdown()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
