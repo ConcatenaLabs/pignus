@@ -203,7 +203,9 @@ def main():
     check("a program that did not run is refused", not V2.approval_ok(V2.approval(sp, {})))
 
     watcher_cases(t)
+    place_of_coin_cases(t)
     service_sanity_cases(t)
+    offer_fund_precheck_cases()
 
     threshold_cases()
     bond_cases()
@@ -420,8 +422,11 @@ class FakeNode:
         for tx, b in self._all():
             if tx["txid"] == txid and vout < len(tx["vout"]):
                 o = tx["vout"][vout]
-                return {"value": o["value"], "asset": o["asset"], "scriptPubKey": o["scriptPubKey"],
-                        "confirmations": 0 if b is None else len(self.blocks) - b["height"]}
+                out = {"value": o["value"], "asset": o["asset"], "scriptPubKey": o["scriptPubKey"],
+                       "confirmations": 0 if b is None else len(self.blocks) - b["height"]}
+                if not getattr(self, "no_bestblock", False):
+                    out["bestblock"] = self.blocks[-1]["hash"]
+                return out
         return None
 
 
@@ -593,6 +598,111 @@ def watcher_cases(t):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def place_of_coin_cases(t):
+    """A coin's block, from the depth `gettxout` gives, counted from the block
+    `gettxout` answered at -- not from the tip the poll started with."""
+    node = FakeNode()
+    node.mine([])
+    tx = {"txid": "6a" * 32, "locktime": 0, "vin": [{"txid": "69" * 32, "vout": 0}],
+          "vout": [vout(0, V2.vault_spk(t, 1_600_000, 1_790_000_100), t.collateral_asset, 1_000_000)]}
+    b = node.mine([tx])
+    for _ in range(3):
+        node.mine([])
+    chain = W2.Chain(node)              # the poll begins here...
+    for _ in range(5):
+        node.mine([])                   # ...and five blocks arrive during it
+    want = ("block", b["height"], b["hash"])
+    got = chain.place_of_coin(tx["txid"], 0)
+    check("a coin's block is counted from gettxout's own bestblock, not the poll's stale tip",
+          got == want, f"{got} != {want}")
+    check("and so is the step `where` reads it into",
+          chain.where({"txid": tx["txid"], "vout": 0}) == want)
+    node.no_bestblock = True
+    got = chain.place_of_coin(tx["txid"], 0)
+    check("without a bestblock, the tip is asked for now rather than remembered",
+          got == want, f"{got} != {want}")
+    node.no_bestblock = False
+    real = node.gettxout
+    node.gettxout = lambda *a: dict(real(*a), confirmations=real(*a)["confirmations"] + 1)
+    got = W2.Chain(node).place_of_coin(tx["txid"], 0)
+    check("a depth that names a block not holding the transaction says nothing rather than "
+          "something wrong", got is None, str(got))
+    node.gettxout = real
+
+
+def offer_fund_precheck_cases():
+    """`v2-offer-fund` asks the book whether it would list the terms before it
+    locks any principal in them, and funds nothing when the answer is no."""
+    import argparse
+    from pignus import cli_v2 as CV
+    calls = {"book": [], "fund": 0}
+
+    class Node:
+        def getblockchaininfo(self):
+            return {"mediantime": 1_790_000_000, "chain": "regtest"}
+
+        def getaddressinfo(self, a):
+            return {"scriptPubKey": "0014" + "11" * 20, "unconfidential": a}
+
+        def getrawtransaction(self, txid, verbose=True):
+            return {"vout": [{"n": 0, "scriptPubKey": {"hex": calls["spk"]}}]}
+
+    def fake_book(base, path, body=None):
+        calls["book"].append((path, body))
+        if body is not None and body.get("check"):
+            return calls["answer"](body)
+        if path == "/v2/offers":
+            return {"offer_id": "o"}
+        raise AssertionError(path)
+
+    def fake_fund(node, offer, lots, fee_asset=None):
+        calls["fund"] += 1
+        calls["spk"] = offer.script_pubkey()
+        return "ef" * 32
+
+    args = argparse.Namespace(
+        book="http://book.invalid", debt_asset="bb" * 32, collateral_asset="aa" * 32,
+        oracles=None, oracle_key=A_KEY, beacon_asset="cc" * 32, oracle_threshold=None,
+        beacon_assets=None, precision=8, liq_bp=12500, target_bp=15000, bonus_bp=10500,
+        lot=100 * 10 ** 8, debt=100 * 10 ** 8, collateral=150 * 10 ** 8, lots=1, term_days=30,
+        recover_days=30, expiry_days=7, lender_address="addr", market="GOLD/USDX", yes=True)
+    saved = (CV._book, V2.fund_offer)
+    CV._book, V2.fund_offer = fake_book, fake_fund
+    try:
+        def refuse(body):
+            raise V2.V2Error("the book says HTTP 400: the offer's terms are refused: one lot's "
+                             "collateral is already below LIQ_BP at this price")
+        calls["answer"] = refuse
+        try:
+            CV.cmd_offer_fund(args, Node())
+            check("an offer the book would refuse to list is not funded", False, "it was")
+        except V2.V2Error as e:
+            check("an offer the book would refuse to list is not funded",
+                  calls["fund"] == 0 and "not funded" in str(e) and "LIQ_BP" in str(e), str(e))
+        check("the book was asked with the offer and no coin",
+              calls["book"] and calls["book"][0][1].get("check") is True
+              and "txid" not in calls["book"][0][1])
+        # A book that says yes but quotes a price the terms are under: the
+        # price is checked here as well, so a lagging book is not the last word.
+        calls["answer"] = lambda body: {"ok": True, "price": 50_000_000}
+        try:
+            CV.cmd_offer_fund(args, Node())
+            check("terms under LIQ_BP at the price the book quotes are not funded either", False)
+        except V2.V2Error as e:
+            check("terms under LIQ_BP at the price the book quotes are not funded either",
+                  calls["fund"] == 0 and "below LIQ_BP" in str(e), str(e))
+        calls["answer"] = lambda body: {"ok": True, "price": 100_000_000}
+        import io
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            CV.cmd_offer_fund(args, Node())
+        check("healthy terms the book confirms are funded and listed",
+              calls["fund"] == 1 and calls["book"][-1][0] == "/v2/offers"
+              and "txid" in calls["book"][-1][1])
+    finally:
+        CV._book, V2.fund_offer = saved
+
+
 def service_sanity_cases(t):
     import tempfile
     from pignus.book import Book
@@ -681,6 +791,23 @@ def service_sanity_cases(t):
         node.mine([good_tx])
         code, body = svc.post("/v2/offers", {"offer": good_off.to_json(), "txid": good_tx["txid"], "vout": 0})
         check("POST /v2/offers accepts a healthy funded offer", code == 200, json.dumps(body)[:200])
+
+        # The same checks, asked BEFORE funding: no coin, nothing stored.
+        n_offers = len(book.list_v2("offers", "all", None))
+        code, body = svc.post("/v2/offers", {"offer": bad_off.to_json(), "check": True})
+        check("a check-only POST /v2/offers refuses terms already under LIQ_BP at the price",
+              code == 400 and "below LIQ_BP" in body.get("error", ""), json.dumps(body))
+        pre_off = V2.V2Offer(ts.with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8, 1_795_000_002)
+        code, body = svc.post("/v2/offers", {"offer": pre_off.to_json(), "check": True})
+        check("and confirms healthy terms with the price it checked them at, needing no coin",
+              code == 200 and body.get("ok") is True and body.get("price") == 100_000_000
+              and body.get("offer_id") == pre_off.offer_id(), json.dumps(body))
+        check("and stores nothing", len(book.list_v2("offers", "all", None)) == n_offers)
+        code, body = svc.post("/v2/offers", {"offer": V2.V2Offer(
+            terms(oracle_x=A_KEY).with_borrower(), 100 * 10 ** 8, 100 * 10 ** 8, 150 * 10 ** 8,
+            1_795_000_000).to_json(), "check": True})
+        check("a check-only POST refuses an oracle the book does not quote too",
+              code == 400 and "does not quote" in body.get("error", ""), json.dumps(body))
 
         # POST /v2/loans rejects invalid terms, unknown oracle keys, and untracked
         # underwater bait vaults (such as 1-atom collateral with a large debt).

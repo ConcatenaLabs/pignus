@@ -227,6 +227,20 @@ BTC_DUST = 330
 # costs its caller nothing, so the unfunded window is short.
 BTC_UNFUNDED_SIGNED_TTL = 900
 BTC_SIGNED_TAKE_TTL = 6 * 3600
+# A pre-vault the Bitcoin node once showed is not given up on one miss: a
+# node restarting, reindexing or between mempool and block answers "no such
+# output" for a moment. It is believed gone only after this many misses in a
+# row spanning at least this many seconds, and until then the take keeps what
+# it had.
+BTC_FUNDING_MISSES = 3
+BTC_FUNDING_MISS_SPAN = 60
+# How often the cross-chain takes are checked against Sequentia for a
+# repayment nobody reported, and the shortest gap between two such scans
+# however often they are asked for. Every one walks the UTXO set once per take,
+# so it runs on its own thread, one at a time, and an HTTP request can only ask
+# for one sooner -- never run one, or wait for one.
+BTC_REPAY_SCAN_INTERVAL = 30
+BTC_REPAY_SCAN_MIN_GAP = 5
 # How many unfunded cross-chain takes (unsigned or signed without Bitcoin
 # funding observed) one client may hold at a time.
 MAX_BTC_UNFUNDED_PER_CLIENT = 4
@@ -709,6 +723,16 @@ class Service:
         self._pending_by_client = {}
         self._btc_takes_by_client = {}
         self._btc_funding_checked = {}
+        # take_id -> (consecutive misses, when the first of them was)
+        self._btc_funding_misses = {}
+        # The repayment scanner: one at a time, woken early by a reader that
+        # wants a fresher answer, and what it last found kept for every reader.
+        self._repay_scan_lock = threading.Lock()
+        self._repay_scan_wake = threading.Event()
+        self._repay_scan = {"running_since": None, "started_at": None,
+                            "finished_at": None, "checked": 0, "failed": 0}
+        # take_id -> when the scan that last checked it successfully began
+        self._repay_checked = {}
         # A vault address is a pure function of the terms, and deriving one is
         # script assembly plus an EC tweak. /v1/loans renders every loan on
         # every fetch, so the derivations are kept.
@@ -2114,13 +2138,22 @@ class Service:
             if loan_id not in ids:
                 ids.append(loan_id)
 
-    def check_btc_take_funded(self, take, force=False):
+    def check_btc_take_funded(self, take, force=False, now=None):
         """Check on the configured Bitcoin node whether a `signed` take's
-        pre-vault outpoint has appeared in the mempool or UTXO set."""
+        pre-vault outpoint has appeared in the mempool or UTXO set.
+
+        A hit is believed at once. A miss is not: one answer of "no such
+        output" is as often a node between states as a coin that went away,
+        and acting on it would hand a funded take's lot to another borrower or
+        end a take whose collateral is on chain. So a take keeps what it had
+        until the misses are confirmed (`BTC_FUNDING_MISSES` in a row over
+        `BTC_FUNDING_MISS_SPAN` seconds), and every write is made only while
+        the take is still `signed` -- never over one that went on to be
+        disbursed or live while this was looking."""
         if self.btc_node is None or not take or take.get("status") != "signed":
             return bool((take or {}).get("btc_funded"))
         tid = take["take_id"]
-        now = time.time()
+        now = time.time() if now is None else now
         if not force and now - self._btc_funding_checked.get(tid, 0) < 2.0:
             cur = self.book.btc_take(tid) or take
             return bool(cur.get("btc_funded"))
@@ -2148,22 +2181,24 @@ class Service:
                     int(take.get("vault_vout", 0)), min_conf=0, prevault=False)
                 funded = v_ok
             except Exception:                           # noqa: BLE001
-                funded = bool(take.get("btc_funded"))
+                return bool(take.get("btc_funded"))
         now_i = int(now)
         if funded:
+            self._btc_funding_misses.pop(tid, None)
             if not take.get("btc_funded"):
-                self.book.update_btc_take(tid, btc_funded=True,
-                                          btc_funded_at=now_i)
+                self.book.update_btc_take_if(tid, "signed", btc_funded=True,
+                                             btc_funded_at=now_i)
             return True
+        misses, first = self._btc_funding_misses.get(tid, (0, now))
+        misses += 1
+        self._btc_funding_misses[tid] = (misses, first)
+        if len(self._btc_funding_misses) > 4096:
+            self._btc_funding_misses.clear()
+        if misses < BTC_FUNDING_MISSES or now - first < BTC_FUNDING_MISS_SPAN:
+            return bool(take.get("btc_funded"))
         if take.get("btc_funded"):
-            self.book.update_btc_take(tid, btc_funded=False)
-        signed_age = now_i - int(take.get("signed_at")
-                                 or take.get("created", now_i))
-        if signed_age > BTC_UNFUNDED_SIGNED_TTL:
-            try:
-                self.book.update_btc_take(tid, status="expired")
-            except TakeMoved:
-                pass
+            self.book.update_btc_take_if(tid, "signed", btc_funded=False)
+        self.book.expire_unfunded_signed(tid, BTC_UNFUNDED_SIGNED_TTL, now_i)
         return False
 
     def sync_btc_funding(self, offer_id=None, force=False):
@@ -2172,12 +2207,19 @@ class Service:
         for t in self.book.list_btc_takes(offer_id=offer_id, status="signed"):
             self.check_btc_take_funded(t, force=force)
 
-    def sync_btc_repayments(self, takes=None):
+    def sync_btc_repayments(self, takes=None, started=None):
         """Watch active Tier B takes on Sequentia so an on-chain repayment or
-        claim is recorded on the book even if a party omits its HTTP report."""
+        claim is recorded on the book even if a party omits its HTTP report.
+
+        Run by the repayment scanner, never by a request handler. Each take
+        checked without an error is stamped with `started`, the time this
+        pass began, so a reader can tell an answer that has looked since it
+        asked from one that has not. Returns (checked, failed)."""
         if self.node is None:
-            return
+            return 0, 0
         from pignus import btc_collateral as BC
+        started = time.time() if started is None else started
+        checked = failed = 0
         rows = takes if takes is not None else self.book.list_btc_takes()
         for take in rows:
             if take.get("status") not in ("disbursed", "live", "repaid"):
@@ -2191,8 +2233,10 @@ class Service:
                     repay_vout=int(take.get("repay_vout", 0) or 0),
                     scan_depth=self.back_scan_cap)
             except Exception:                           # noqa: BLE001
+                failed += 1
                 continue
             tid = take["take_id"]
+            checked += 1
             if found is not None:
                 if found["state"] == "claimed":
                     fields = {"status": "claimed",
@@ -2224,10 +2268,85 @@ class Service:
                 # confirming or being claimed must not block future updates.
                 self.book.update_btc_take(tid, repay_txid="", repay_vout=0,
                                           repaid_txid="")
+            with self._lock:
+                self._repay_checked[tid] = started
+        return checked, failed
+
+    def scan_btc_repayments(self, blocking=False):
+        """One repayment pass over every active take, single-flight: a pass
+        already running is never joined by a second, which would only ask the
+        node for a UTXO-set walk it refuses while one is under way. Returns
+        False when it did not run."""
+        if self.node is None:
+            return False
+        if not self._repay_scan_lock.acquire(blocking=blocking):
+            return False
+        try:
+            started = time.time()
+            with self._lock:
+                self._repay_scan["running_since"] = started
+            checked, failed = 0, 0
+            try:
+                checked, failed = self.sync_btc_repayments(started=started)
+            except Exception as e:                      # noqa: BLE001
+                failed += 1
+                print(f"pignusd: the repayment scan failed: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+            live = {t["take_id"] for t in self.book.list_btc_takes()}
+            with self._lock:
+                for tid in [t for t in self._repay_checked if t not in live]:
+                    del self._repay_checked[tid]
+                self._repay_scan = {"running_since": None,
+                                    "started_at": started,
+                                    "finished_at": time.time(),
+                                    "checked": checked, "failed": failed}
+        finally:
+            self._repay_scan_lock.release()
+        return True
+
+    def request_btc_repay_scan(self):
+        """Ask the scanner for a pass soon. Returns at once: the reader gets
+        what the last pass found, and asks again to see the next one."""
+        if self.node is not None:
+            self._repay_scan_wake.set()
+
+    def repay_scan_view(self):
+        """What the repayment scanner last did, for a reader judging how fresh
+        a take's repayment state is; None when this book watches no node."""
+        if self.node is None:
+            return None
+        with self._lock:
+            return dict(self._repay_scan, interval=self.repay_scan_interval())
+
+    def repay_checked_at(self, take_id):
+        with self._lock:
+            return self._repay_checked.get(take_id)
+
+    def repay_scan_interval(self):
+        return min(BTC_REPAY_SCAN_INTERVAL, self.poll_interval)
+
+    def repay_scan_loop(self):
+        """The repayment scanner's own thread: a pass every interval, or
+        sooner when asked, but never two closer than BTC_REPAY_SCAN_MIN_GAP
+        -- so however many readers ask, the node walks its UTXO set at a rate
+        this book chose."""
+        while True:
+            self._repay_scan_wake.wait(self.repay_scan_interval())
+            self._repay_scan_wake.clear()
+            with self._lock:
+                last = self._repay_scan.get("started_at") or 0
+            gap = BTC_REPAY_SCAN_MIN_GAP - (time.time() - last)
+            if gap > 0:
+                time.sleep(gap)
+            try:
+                self.scan_btc_repayments(blocking=True)
+            except Exception as e:                      # noqa: BLE001
+                print(f"pignusd: the repayment scan failed: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
 
     def refresh_btc_takes(self):
         self.sync_btc_funding()
-        self.sync_btc_repayments()
+        self.request_btc_repay_scan()
 
     def pending_btc_takes(self, key):
         """How many active unfunded cross-chain takes this client holds:
@@ -2307,7 +2426,10 @@ class Service:
         """
         from pignus import btc_collateral as BC
         from pignus import btc_relay as R
-        loan_d = dict(offer["loan"])
+        # The offer's own terms only: a record stored before offers were
+        # trimmed at the door may still carry fields nobody signed.
+        loan_d = {k: v for k, v in dict(offer["loan"]).items()
+                  if k in R.OFFER_FIELDS}
         loan_d["borrower_x"] = str(body["borrower_x"]).lower()
         loan_d["h_w"] = str(body["h_w"]).lower()
         loan_d["borrower_prog"] = R.check_program(body["borrower_prog"],
@@ -3541,11 +3663,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, served_loan(rec))
         if path == "/v1/btc/takes":
             ox = (q.get("oracle_x", [None])[0] or "").lower()
-            if ox and s.node is not None:
-                cand = [t for t in s.book.list_btc_takes()
-                        if str((t.get("loan") or {}).get("oracle_x", "")).lower()
-                        == ox]
-                s.sync_btc_repayments(cand)
+            # An oracle asking before it co-signs a seizure wants the newest
+            # word on repayments; it gets the last pass's, and a pass is asked
+            # for. Never run here: a scan walks the node's UTXO set per take,
+            # which in a request handler is a lever anyone can pull, and it
+            # would collide with the scanner's own.
+            asked_at = time.time()
+            if ox:
+                s.request_btc_repay_scan()
             takes = s.book.list_btc_takes(
                 offer_id=q.get("offer_id", [None])[0],
                 status=q.get("status", [None])[0])
@@ -3559,7 +3684,17 @@ class Handler(BaseHTTPRequestHandler):
                 takes = [t for t in takes
                          if str((t.get("loan") or {}).get("oracle_x", "")).lower()
                          == ox]
-            return self._send(200, {"takes": [served_loan(t) for t in takes]})
+            out = {"takes": [served_loan(t) for t in takes]}
+            scan = s.repay_scan_view()
+            if scan is not None:
+                # In THIS book's clock, both of them: a reader compares a
+                # take's `repay_checked_at` with the `now` of its own first
+                # request, and never with a clock of its own.
+                for t in out["takes"]:
+                    t["repay_checked_at"] = s.repay_checked_at(t["take_id"])
+                out["now"] = asked_at
+                out["repayment_scan"] = scan
+            return self._send(200, out)
         if path.startswith("/v1/btc/take/"):
             # A COPY. Serialising the stored record hands `json.dumps` a dict
             # another thread is writing to, which raises mid-response on a
@@ -3639,7 +3774,15 @@ class Handler(BaseHTTPRequestHandler):
                 # somebody else's key would make their own responder pay out.
                 from pignus import btc_relay as R
                 from pignus import btc_collateral as BC
-                loan = dict(body.get("loan") or {})
+                # The lender's terms and nothing else. The signature covers
+                # exactly OFFER_FIELDS, so anything beside them is unsigned
+                # filler a publisher chose -- and it would ride into every
+                # take of the offer, where a field such as `payment_hash` or
+                # `h_w` reads as a fact about somebody else's loan.
+                raw = body.get("loan") or {}
+                if not isinstance(raw, dict):
+                    raise ValueError("the offer's loan is an object")
+                loan = {k: v for k, v in raw.items() if k in R.OFFER_FIELDS}
                 for k in ("btc_amount", "lender_x", "oracle_x", "recover_after",
                           "debt_asset", "debt", "repay_deadline", "abort_after",
                           "d_refund", "lender_prog", "upgrade_fee",
@@ -4073,10 +4216,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "take_id": take["take_id"]})
             if path in ("/v1/btc/claimed-principal", "/v1/btc/repaid"):
                 # The BORROWER's own reports. Both are signed by the key the
-                # take already names; when a Sequentia node is configured, a
-                # repayment report is checked directly against the chain so a
-                # verified repayment blocks oracle seizure co-signing while a
-                # fabricated txid is rejected at the door.
+                # take already names. A repayment report is checked directly
+                # against the chain, so a verified repayment blocks oracle
+                # seizure co-signing while a fabricated txid is rejected at the
+                # door -- and a book with no Sequentia node refuses it.
                 from pignus import btc_relay as R
                 from pignus import btc_collateral as BC
                 take = s.book.btc_take(body.get("take_id"))
@@ -4106,24 +4249,31 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(409, {
                             "error": "this take has no payment hash yet, so no "
                                      "repayment address exists for it"})
+                    # Believed only off the chain. A repayment recorded here
+                    # stops an oracle co-signing a seizure, so a book that
+                    # cannot look -- no Sequentia node -- records nothing: a
+                    # borrower's word alone would hold their collateral out
+                    # of reach of a liquidation they never paid off.
+                    if s.node is None:
+                        return self._send(503, {
+                            "error": "this book has no Sequentia node, so it "
+                                     "cannot check a repayment on chain and "
+                                     "will not record one on a report alone"})
                     fields = {"repay_txid": txid, "repay_vout": vout,
                               "repaid_txid": txid, "repaid_auth": auth}
-                    if s.node is not None:
-                        got = BC.verify_repayment_outpoint(
-                            s.node, s.btc_take_loan(take), txid, vout,
-                            scan_depth=s.back_scan_cap)
-                        if got is None:
-                            raise NotOnChain(
-                                "that outpoint does not hold this loan's "
-                                "repayment on Sequentia")
-                        if got["state"] == "claimed":
-                            fields["status"] = "claimed"
-                            fields["claim_txid"] = got["claim_txid"]
-                        elif int(got.get("confirmations") or 0) >= 1 \
-                                and take.get("status") in ("disbursed", "live",
-                                                           "repaid"):
-                            fields["status"] = "repaid"
-                    elif take.get("status") in ("disbursed", "live", "repaid"):
+                    got = BC.verify_repayment_outpoint(
+                        s.node, s.btc_take_loan(take), txid, vout,
+                        scan_depth=s.back_scan_cap)
+                    if got is None:
+                        raise NotOnChain(
+                            "that outpoint does not hold this loan's "
+                            "repayment on Sequentia")
+                    if got["state"] == "claimed":
+                        fields["status"] = "claimed"
+                        fields["claim_txid"] = got["claim_txid"]
+                    elif int(got.get("confirmations") or 0) >= 1 \
+                            and take.get("status") in ("disbursed", "live",
+                                                       "repaid"):
                         fields["status"] = "repaid"
                     s.book.update_btc_take(
                         take["take_id"],
@@ -4293,6 +4443,9 @@ def main():
     # /healthz answers "initial sync" from the start.
     threading.Thread(target=svc.loop, args=(svc.poll_interval,),
                      daemon=True).start()
+    if svc.node is not None:
+        threading.Thread(target=svc.repay_scan_loop, daemon=True,
+                         name="btc-repayments").start()
     print(f"pignusd: {len(svc.markets)} market(s), book {cfg['book']}, "
           f"serving on {host}:{port}; syncing", file=sys.stderr)
     srv.serve_forever()

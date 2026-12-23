@@ -744,24 +744,65 @@ def check_seize_request(request, require_offer=True):
             "agreed to: the lender's own signature over the offer can be made "
             "again over any strike. Refusing. `btc-seize-sighash --book` "
             "fetches it from the take.")
-    oid = R.offer_id(offered, loan.market, lots)
-    accepted = {"btc_offer_id": oid, "borrower_x": loan.borrower_x,
-                "h_w": loan.h_w, "borrower_prog": loan.borrower_prog,
-                "borrower_ver": loan.borrower_ver,
-                "prevault_txid": request.get("prevault_txid", ""),
-                "prevault_vout": request.get("prevault_vout", "")}
-    try:
-        ok = R.verify_take(loan.borrower_x, take_auth, **accepted)
-    except ValueError as e:
-        raise ValueError(f"this seizure request cannot be checked against the "
-                         f"borrower's acceptance: {e}") from None
-    if not ok:
-        raise ValueError(
-            "the borrower's acceptance in that seizure request does not verify "
-            "over THIS loan's terms. The borrower signed the id of the offer "
-            "they took, and these terms hash to a different id -- a strike, or "
-            "something else the lender signed, has changed since. Refusing.")
+    seize_request_payout(request, loan)
     return loan, want
+
+
+def borrower_payout_from_take(loan, take_auth, offer_lots=1,
+                              prevault_txid="", prevault_vout=""):
+    """The borrower's Sequentia payout program and witness version, as the
+    BORROWER signed them in their acceptance of the take.
+
+    Neither is in any Bitcoin script, so the seizure sighash does not pin them,
+    and the party asking for a seizure is the lender. A lender who could name
+    the borrower's program could name one that hashes to a repayment address
+    nobody paid, and a repayment check run against it would find nothing. So
+    the program and version are believed only under `take_auth`, a signature
+    by `loan.borrower_x` -- the key the Bitcoin vault itself is built from --
+    over the offer id, the borrower's own choices and the pre-vault outpoint.
+
+    Returns `(borrower_prog, borrower_ver)`. Raises ValueError whenever they
+    cannot be derived or do not verify, so every caller fails closed.
+    """
+    from . import btc_relay as R
+    if not take_auth:
+        raise ValueError(
+            "no borrower acceptance (`take_auth`) to read the borrower's "
+            "Sequentia payout from, so the repayment address cannot be "
+            "derived")
+    try:
+        prog = R.check_program(str(loan.borrower_prog or ""),
+                               loan.borrower_ver)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"the borrower's Sequentia payout program cannot be "
+                         f"read ({e}), so the repayment address cannot be "
+                         f"derived") from None
+    ver = int(loan.borrower_ver)
+    oid = R.offer_id(loan_to_dict(loan), loan.market, int(offer_lots or 1))
+    accepted = {"btc_offer_id": oid, "borrower_x": loan.borrower_x,
+                "h_w": loan.h_w, "borrower_prog": prog, "borrower_ver": ver,
+                "prevault_txid": prevault_txid, "prevault_vout": prevault_vout}
+    if not R.verify_take(loan.borrower_x, str(take_auth), **accepted):
+        raise ValueError(
+            "the borrower's acceptance does not verify over THIS loan's terms "
+            "and payout. The borrower signed the id of the offer they took and "
+            "the Sequentia program they are paid at; these hash to something "
+            "else -- a strike, a payout program, or another term the borrower "
+            "never agreed to, has changed since. Refusing.")
+    return prog, ver
+
+
+def seize_request_payout(request, loan=None):
+    """`borrower_payout_from_take` for a seizure request: the borrower's
+    payout as the borrower signed it, read with the request's own acceptance,
+    lot count and pre-vault outpoint. Raises ValueError when it cannot be."""
+    if loan is None:
+        loan = loan_from_dict(request["loan"])
+    return borrower_payout_from_take(
+        loan, str(request.get("take_auth") or ""),
+        offer_lots=int(request.get("offer_lots", 1) or 1),
+        prevault_txid=request.get("prevault_txid", ""),
+        prevault_vout=request.get("prevault_vout", ""))
 
 
 def seize_is_justified(loan, attestation, strike=None, oracle_keys=None) -> bool:
@@ -1425,6 +1466,32 @@ def verify_repayment_outpoint(node, loan, txid, vout,
     return None
 
 
+# A node runs one `scantxoutset` at a time, for every caller it has: a second
+# one started while the first walks the UTXO set is refused outright rather
+# than queued. Two services reading the same node -- a book's repayment watcher
+# and an oracle asked to co-sign a seizure -- meet that as an error neither
+# caused, so a refusal of that kind is waited out briefly rather than reported.
+SCAN_BUSY_RETRIES = 20
+SCAN_BUSY_WAIT = 0.25
+
+
+def scan_utxos(node, descriptors, retries=SCAN_BUSY_RETRIES,
+               wait=SCAN_BUSY_WAIT):
+    """`scantxoutset start` over `descriptors`, retried while the node says
+    another scan is already in progress. Any other failure, and a scan still
+    busy after `retries`, propagates so the caller fails closed."""
+    import time as _time
+    attempt = 0
+    while True:
+        try:
+            return node.scantxoutset("start", list(descriptors)) or {}
+        except Exception as e:                          # noqa: BLE001
+            if "in progress" not in str(e).lower() or attempt >= int(retries):
+                raise
+        attempt += 1
+        _time.sleep(float(wait))
+
+
 def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
                        since_height=None, scan_depth=SPEND_SCAN_DEPTH):
     """Inspect Sequentia `node` directly for any active or claimed repayment of
@@ -1434,33 +1501,36 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
     `loan.repayment_spk()` via `scantxoutset`, checks the mempool for either an
     unspent repayment output or a claim witness revealing the 32-byte preimage
     of `loan.payment_hash`, and walks recent blocks for a confirmed claim
-    revealing that preimage. Lets RPC failures propagate so callers fail closed.
+    revealing that preimage. Lets RPC failures propagate so callers fail closed,
+    and raises ValueError when the loan names no payout programs to build the
+    repayment address from.
     """
     phash = str(loan.payment_hash or "").lower()
     if not phash:
         return None
-    can_derive = bool(loan.borrower_prog and loan.lender_prog)
-    if repay_txid and can_derive:
+    # The repayment address is the one thing every check below hangs on. A
+    # loan that cannot name it is one whose repayment cannot be looked for,
+    # and "looked and found nothing" must never be what that reads as.
+    spk = loan.repayment_spk().hex()
+    if repay_txid:
         got = verify_repayment_outpoint(node, loan, repay_txid, repay_vout,
                                         scan_depth=scan_depth)
         if got is not None:
             return got
     tip = int(node.getblockcount())
     want = int(loan.debt)
-    spk = loan.repayment_spk().hex() if can_derive else None
-    if spk:
-        desc = node.getdescriptorinfo(f"raw({spk})")["descriptor"]
-        res = node.scantxoutset("start", [desc]) or {}
-        sc_tip = int(res.get("height", 0) or tip)
-        for u in res.get("unspents", []):
-            if u.get("asset") not in (None, loan.debt_asset):
-                continue
-            if _atoms(u.get("amount", 0)) != want:
-                continue
-            uh = int(u.get("height", 0) or 0)
-            conf = max(1, sc_tip - uh + 1) if sc_tip and uh else 1
-            return {"state": "repaid", "txid": str(u["txid"]).lower(),
-                    "vout": int(u["vout"]), "confirmations": conf}
+    desc = node.getdescriptorinfo(f"raw({spk})")["descriptor"]
+    res = scan_utxos(node, [desc])
+    sc_tip = int(res.get("height", 0) or tip)
+    for u in res.get("unspents", []):
+        if u.get("asset") not in (None, loan.debt_asset):
+            continue
+        if _atoms(u.get("amount", 0)) != want:
+            continue
+        uh = int(u.get("height", 0) or 0)
+        conf = max(1, sc_tip - uh + 1) if sc_tip and uh else 1
+        return {"state": "repaid", "txid": str(u["txid"]).lower(),
+                "vout": int(u["vout"]), "confirmations": conf}
     mem_txs = []
     for mtxid in node.getrawmempool() or []:
         try:
@@ -1478,7 +1548,7 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
                         "vout": int(vin.get("vout", 0) or 0),
                         "claim_txid": tx["txid"], "secret_t": secret.hex(),
                         "confirmations": 0}
-    if spk and (not int(loan.repay_deadline or 0) or tip < int(loan.repay_deadline)):
+    if not int(loan.repay_deadline or 0) or tip < int(loan.repay_deadline):
         for tx in mem_txs:
             for o in tx.get("vout", []):
                 n_idx = int(o.get("n", 0))

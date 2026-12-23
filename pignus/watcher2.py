@@ -140,15 +140,38 @@ class Chain:
 
     def place_of_coin(self, txid, vout):
         """Where an unspent coin's transaction is, from `gettxout`, which
-        answers without an index: its depth gives its block."""
+        answers without an index: its depth gives its block.
+
+        The depth is counted from the block `gettxout` itself answered at
+        (`bestblock`), not from the tip this poll began with: blocks arrive
+        while a poll runs, and a depth read against an older tip names a
+        block above the coin's -- or one past the tip that does not exist.
+        Without a `bestblock` to read, the node's tip is asked for now. The
+        block named is then checked to hold the transaction, and when it
+        does not -- a reorg between the two questions -- this says nothing
+        rather than something wrong, and the slower searches answer."""
         o = self.node.gettxout(txid, int(vout), True)
         if not o:
             return None
         conf = int(o.get("confirmations") or 0)
         if conf < 1:
             return ("mempool",)
-        height = self.tip - conf + 1
-        return ("block", height, self.node.getblockhash(height))
+        base = None
+        best = o.get("bestblock")
+        if best:
+            try:
+                base = int(self.node.getblockheader(best)["height"])
+            except Exception:                   # noqa: BLE001
+                base = None
+        if base is None:
+            base = int(self.node.getblockcount())
+        height = base - conf + 1
+        if height < 0:
+            return None
+        b = self.block(height)
+        if not any(tx.get("txid") == txid for tx in b.get("tx", [])):
+            return None
+        return ("block", height, b["hash"])
 
     def block(self, height):
         if height not in self._blocks:

@@ -161,6 +161,21 @@ def cmd_offer_fund(args, node):
     bad = offer.sanity_check()
     if bad:
         raise V2.V2Error("refused: " + "; ".join(bad))
+    # The book lists an offer only if one lot's collateral clears LIQ_BP at the
+    # price it holds, and it can only say so after the principal is locked in
+    # the offer -- where it stays, unlisted, until EXPIRY. So the book is asked
+    # first, with the same checks and no coin, and a refusal funds nothing.
+    try:
+        pre = _book(args.book, "/v2/offers", {"offer": json.loads(offer.to_json()), "check": True})
+    except V2.V2Error as e:
+        raise V2.V2Error(f"not funded: {e}") from None
+    if not (isinstance(pre, dict) and pre.get("ok")):
+        raise V2.V2Error("not funded: the book did not confirm it would list these terms")
+    if pre.get("price") is not None:
+        price = int(pre["price"])
+        bad = offer.sanity_check(price=price)
+        if bad:
+            raise V2.V2Error(f"not funded: at the book's price {price}: " + "; ".join(bad))
     spk = offer.script_pubkey()
     th = terms.offer_template()
     print(f"Before funding: template {V2.KNOWN_TEMPLATES[th]} ({th[:16]}…), {terms.oracle_label()}, "

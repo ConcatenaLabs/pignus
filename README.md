@@ -1095,6 +1095,18 @@ hand, and nothing then holds the lender to any strike. `--max-age`
 (600 seconds by default) is how recent the justifying price must be, and
 `--allow-stale` co-signs against an older one.
 
+Before it co-signs, the oracle also asks whether the borrower has already
+repaid: the configured `book` must serve this loan's take as `live` -- matched
+by the payment hash the lender reported and the lender key the vault names,
+and by nothing a borrower could copy -- and, with `rpc` (or `--rpc`), its own
+Sequentia node must show no repayment and no claimed one. The repayment
+address is built from the borrower's payout program as the borrower signed it
+in their acceptance (`take_auth`), never from what the request merely says, so
+a request without a verifiable acceptance is refused whenever `rpc` is
+configured. With neither `rpc` nor `book` the seizure is refused unless
+`--allow-unlisted` says the operator has checked the loan by hand;
+`--allow-unpinned-strike` vouches for the strike only and does not waive this.
+
 The request also carries the lender's signed offer and the borrower's
 acceptance of it, which pin the strike (*Native BTC collateral* above says
 why a sighash alone cannot). The published record carries the loan and that
@@ -1255,6 +1267,8 @@ tests/test_attestation_formats.py  formats 1 and 2, the vendored reader, and
 tests/test_liquidator.py           what the liquidation bot refuses
 tests/test_btc_relay.py            the relay and the lender's responder
 tests/test_btc_relay_auth.py       what the relay may be believed about
+tests/test_btc_seize_guards.py     what a BTC seizure is judged on, and what
+                                   the book may say about a repayment
 tests/test_web.mjs                 web/pignus.js against the golden vectors
 tests/test_offer_web.mjs           web/offer.js against them
 tests/test_repurchase_web.mjs      web/repurchase.js against them

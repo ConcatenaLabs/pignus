@@ -44,6 +44,15 @@ def _canon(market):
     return "/".join(p.strip().upper() for p in str(market).split("/"))
 
 
+def _where_coin(node, coin):
+    """Where a coin just read from the UTXO set is: from its depth, or -- when
+    a block arrived or was undone between the two questions -- by the slower
+    searches, which always answer."""
+    chain = Chain(node)
+    return (chain.place_of_coin(coin.txid, coin.vout)
+            or chain.where({"txid": coin.txid, "vout": coin.vout}))
+
+
 class V2Service:
     def __init__(self, svc):
         self.svc = svc
@@ -250,6 +259,14 @@ class V2Service:
             if strangers:
                 return 400, {"error": "the offer names an oracle this book does not quote: " + ", ".join(
                     k[:16] + "…" for k in strangers)}
+            if body.get("check"):
+                # The checks above and nothing else: what a lender runs BEFORE
+                # funding, so terms this book would refuse to list -- one lot
+                # already under LIQ_BP at the attested price, say -- are found
+                # out while the principal is still in their wallet rather than
+                # locked in an offer nobody can see until EXPIRY.
+                return 200, {"ok": True, "offer_id": offer.offer_id(),
+                             "price": att["price"] if att else None}
             coin = V2.coin_at(s.node, body["txid"], int(body["vout"]))
             if coin is None:
                 return 400, {"error": "no unspent coin at that outpoint"}
@@ -258,7 +275,7 @@ class V2Service:
                                       "coin disagree"}
             if coin.asset != offer.terms.debt_asset or coin.amount < offer.lot:
                 return 400, {"error": "that coin holds less than one lot of the debt asset"}
-            w = Chain(s.node).place_of_coin(coin.txid, coin.vout)
+            w = _where_coin(s.node, coin)
             try:
                 rec = s.book.put_offer_v2(offer, coin, _place(w))
             except OfferExists as e:
@@ -292,7 +309,7 @@ class V2Service:
                 att = self.attestation_for(terms)
                 if att and V2.seized_value_atoms(terms, coin.amount, att["price"]) < debt:
                     return 400, {"error": "that vault's collateral does not cover its debt at the current price"}
-            w = Chain(s.node).place_of_coin(coin.txid, coin.vout)
+            w = _where_coin(s.node, coin)
             o = {"terms": terms.with_borrower("", terms.borrower_hash), "borrower_hash": terms.borrower_hash,
                  "txid": coin.txid, "vout": coin.vout, "amount": coin.amount, "asset": coin.asset,
                  "spk": coin.spk, "debt": debt, "last_time": last, "where": _place(w),

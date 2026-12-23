@@ -82,6 +82,7 @@ run "a cached spend's depth, and a reorg under it" python3 tests/test_spend_dept
 run "a cross-chain offer's own end"   python3 tests/test_offer_expiry.py
 run "BTC relay: what it may be believed about" python3 tests/test_btc_relay_auth.py
 run "BTC relay + lender responder"     python3 tests/test_btc_relay.py
+run "BTC seizure: what it is judged on, and what the book may say" python3 tests/test_btc_seize_guards.py
 run "BTC principal disbursement"       python3 tests/test_btc_disburse.py
 # test_platform runs on the node's functional-test framework, which wants the
 # config.ini that `configure` generates. A worktree does not have one, so look

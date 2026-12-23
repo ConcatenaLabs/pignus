@@ -942,7 +942,15 @@ One offer, as above. 404 when there is none.
 that funds it. Refused (400) when the terms fail the builder's checks, an
 oracle they name is not one this book quotes, there is no unspent coin there, the coin
 does not pay the offer's script, or it holds less than one lot of the debt
-asset; 409 when the offer is listed already at another coin.
+asset; 409 when the offer is listed already at another coin. The terms are
+checked at the price this book holds for the offer's own oracle(s): one lot
+whose collateral is already under `LIQ_BP` is refused.
+
+`{"offer": {…}, "check": true}` runs the same checks of the terms -- the
+builder's, the price, the oracles -- and nothing that needs a coin, answering
+`{"ok": true, "offer_id": "…", "price": …}` (the price checked against, or
+null when this book holds none) or the same 400. `pignus-cli v2-offer-fund`
+asks it before it funds anything.
 
 ### `GET /v2/loans`
 
@@ -1158,7 +1166,10 @@ Thirteen fields of `loan` are required and must be non-empty: `btc_amount`,
 `repay_deadline`, `abort_after`, `d_refund`, `lender_prog`, `upgrade_fee`,
 `market` (the loan's own copy, beside the sibling `market`) and `strike`. The
 rest of the fields shown above are optional; the borrower's own -- `borrower_x`
-and `h_w` -- belong to a take and are never in an offer.
+and `h_w` -- belong to a take and are never in an offer. Only the fields the
+signature covers are kept: anything else in `loan` (a `payment_hash`, an `h_w`,
+a field of the publisher's own) is dropped at the door, because it is signed by
+nobody and would otherwise ride into every take of the offer.
 
 `btc_amount`, `debt`, `principal` and `strike` are decimal strings, for the
 reason every other amount on this book is one. The rest of the loan -- heights,
@@ -1324,6 +1335,17 @@ operator retiring a key checks before they stop the instance: on this tier the
 oracle's signature IS the liquidation, so a live take still naming a retired key
 has lost its lender's only way to seize.
 
+A book with a Sequentia node checks every active take for a repayment nobody
+reported, on a thread of its own, one pass at a time, at most every few
+seconds. The listing never runs that check; it serves what the last pass
+found, and `?oracle_x=` asks for another pass soon. Beside the takes it then
+serves `now` (when this request was answered, in the book's clock),
+`repayment_scan` (`started_at`, `finished_at`, `running_since`, `checked`,
+`failed`, `interval`) and, on each take, `repay_checked_at`: when the pass that
+last checked it began. An oracle about to co-sign a seizure waits until the
+take's `repay_checked_at` is at or after the `now` of its first request, so
+the answer it acts on has looked since it asked.
+
 ### `GET /v1/btc/take/{id}`
 
 One take. 404 if there is none. This is what the page polls while it waits for a
@@ -1395,12 +1417,13 @@ can send it again.
 The borrower's own reports: where they took the principal, and where they paid
 the debt. Both are signed by the key the take names (`/v1/btc/claimed-principal`
 records `principal_claim_txid`; `/v1/btc/repaid` records `repay_txid`,
-`repay_vout` and `repaid_txid`). When a Sequentia node is configured on the
-book, `/v1/btc/repaid` verifies that the named outpoint actually holds this
-loan's repayment on Sequentia (or has already been claimed with this loan's
-payment preimage), advancing a confirmed live loan to `status: "repaid"` (or
-`"claimed"`) and refusing an outpoint that does not carry the repayment with
-`400`.
+`repay_vout` and `repaid_txid`). `/v1/btc/repaid` verifies that the named
+outpoint actually holds this loan's repayment on Sequentia (or has already been
+claimed with this loan's payment preimage), advancing a confirmed live loan to
+`status: "repaid"` (or `"claimed"`) and refusing an outpoint that does not carry
+the repayment with `400`. A recorded repayment stops an oracle co-signing a
+seizure, so a book with no Sequentia node records none on a report alone: it
+answers `503`.
 
 ```json
 {"take_id": "…", "txid": "…", "vout": 0, "auth": "<64-byte hex>"}

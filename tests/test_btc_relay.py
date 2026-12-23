@@ -729,6 +729,47 @@ def test_unfunded_quota_and_single_lot_responder(base_loan):
               and ("has already funded all 1 of its lots; not signing"
                    in r_pass1.stderr + r_pass2.stderr),
               f"signed_count={signed_count}\n{r_pass1.stderr}\n{r_pass2.stderr}")
+
+        # The relay calls the signed take `expired` -- its own node missed the
+        # pre-vault -- while the collateral is on THIS key's node. The lot is
+        # still this key's: signing the other take as well would be two
+        # releases against one lot. Only this key's own node frees it.
+        loans = {tk1["take_id"]: (ln1, ptx1), "secondtake0001": (ln2, ptx2)}
+        signed_tid = next(t for t in loans if st_after.get(t, {}).get("vault_txid"))
+        other_tid = next(t for t in loans if t != signed_tid)
+        s_ln, s_ptx = loans[signed_tid]
+        btc_utxos[(s_ptx, 0)] = {
+            "value": s_ln.prevault_value() / 1e8,
+            "scriptPubKey": {"hex": s_ln.prevault_spk().hex()},
+            "confirmations": 1}
+        proc.terminate(); proc.wait(timeout=10)
+        bk_raw = json.load(open(book_path))
+        bk_raw["btc_takes"][signed_tid]["status"] = "expired"
+        json.dump(bk_raw, open(book_path, "w"))
+        proc = subprocess.Popen([sys.executable, os.path.join(BIN, "pignusd"),
+                                 "--config", cfg], stdout=subprocess.DEVNULL,
+                                stderr=open(os.path.join(root, "d.log"), "a"))
+        for _ in range(60):
+            try:
+                get(base + "/healthz"); break
+            except Exception:
+                time.sleep(0.25)
+        r_exp = run_responder()
+        st_exp = json.load(open(st_path))
+        # A refusal is printed once per reason and kept in the state file,
+        # which is where it is read back from.
+        check("a relay calling a signed take `expired` does not free its lot "
+              "while this key's own node sees the collateral",
+              not st_exp.get(other_tid, {}).get("vault_txid")
+              and "has already funded all 1 of its lots; not signing"
+              in str(st_exp.get(other_tid, {}).get("waiting") or ""),
+              f"{st_exp.get(other_tid)}\n{r_exp.stderr[-600:]}")
+        del btc_utxos[(s_ptx, 0)]
+        r_gone = run_responder()
+        st_gone = json.load(open(st_path))
+        check("and frees it once this key's own node agrees the funding never "
+              "came", bool(st_gone.get(other_tid, {}).get("vault_txid")),
+              r_gone.stderr[-600:])
     finally:
         if proc.poll() is None:
             proc.terminate()

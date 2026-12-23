@@ -870,38 +870,92 @@ class Oracle:
                 "a price the daemon itself no longer stands behind justifies "
                 "nothing. Wait for it to sign again, or pass --allow-stale.")
 
-    def _take_is_live(self, loan):
-        """Refuse a seizure of a loan the book says is not live or has already
-        been repaid."""
+    # How long a seizure waits for the book to look at Sequentia again after
+    # it was asked, and how often it asks. The book's repayment scan runs on a
+    # thread of its own and the listing serves what it last found, so an
+    # answer that has not looked since the question is not an answer to it.
+    BOOK_SCAN_WAIT = 60
+    BOOK_SCAN_POLL = 1.0
+
+    def _book_takes(self):
+        """The book's takes under this oracle's key, with what it says about
+        how fresh their repayment state is."""
         import urllib.request
         me = self.xonly.hex()
         try:
             with urllib.request.urlopen(
                     f"{self.book}/v1/btc/takes?oracle_x={me}", timeout=10) as r:
-                takes = json.loads(r.read().decode()).get("takes") or []
+                body = json.loads(r.read().decode())
         except Exception as e:                          # noqa: BLE001
             raise SystemExit(
                 f"REFUSED: the book at {self.book} could not be asked whether "
                 f"this loan is still open ({type(e).__name__}: {e}). Pass "
                 f"--allow-unlisted to co-sign without asking.")
-        bx = str(loan.get("borrower_x", "")).lower()
-        hw = str(loan.get("h_w", "")).lower()
+        if not isinstance(body, dict):
+            raise SystemExit(f"REFUSED: the book at {self.book} answered "
+                             f"something that is not a list of takes.")
+        return body
+
+    @staticmethod
+    def _takes_of(loan, takes):
+        """The takes that ARE this loan, matched on two things a borrower
+        cannot forge, and nothing else.
+
+        The take's TOP-LEVEL payment hash is written only by the lender's
+        signed hash report, and the book's commitment ledger lets one hash
+        belong to one take. The take's lender key is the one the offer was
+        signed under. A borrower who publishes an offer of their own and takes
+        it can put any hash they like inside its `loan`, and sign any report
+        under their own lender key -- but not under THIS loan's lender key,
+        which is in the Bitcoin script the seizure spends. A match on anything
+        weaker let such a take, parked in `requested`, hold every seizure of
+        the real loan off for good."""
+        lx = str(loan.get("lender_x", "")).lower()
         ph = str(loan.get("payment_hash", "")).lower()
-        hit = []
-        for t in takes:
-            tl = t.get("loan") or {}
-            tbx = str(tl.get("borrower_x") or t.get("borrower_x", "")).lower()
-            if tbx != bx:
-                continue
-            thw = str(tl.get("h_w", "")).lower()
-            tph = str(t.get("payment_hash") or tl.get("payment_hash", "")).lower()
-            if (hw and thw == hw) or (ph and tph == ph):
-                hit.append(t)
-        if not hit:
-            raise SystemExit(
-                f"REFUSED: the book at {self.book} serves no take for this "
-                f"loan under this oracle's key. A loan arranged by hand never "
-                f"passed a relay; pass --allow-unlisted if that is the case.")
+        if not (lx and ph):
+            return []
+        return [t for t in takes
+                if isinstance(t, dict)
+                and str((t.get("loan") or {}).get("lender_x", "")).lower() == lx
+                and str(t.get("payment_hash", "")).lower() == ph]
+
+    def _take_is_live(self, loan):
+        """Refuse a seizure of a loan the book says is not live or has already
+        been repaid -- judged on an answer the book gave AFTER it was asked.
+
+        A book that watches Sequentia checks its live takes for repayment on
+        a scanner of its own and serves what the last pass found, stamping
+        each take with when that pass began (`repay_checked_at`) and each
+        answer with when it was given (`now`), both in the book's clock. A
+        live take not checked since the first answer is asked about again
+        until it has been, or refused when the book does not get to it."""
+        ref = None
+        deadline = time.monotonic() + self.BOOK_SCAN_WAIT
+        while True:
+            body = self._book_takes()
+            hit = self._takes_of(loan, body.get("takes") or [])
+            if not hit:
+                raise SystemExit(
+                    f"REFUSED: the book at {self.book} serves no take for this "
+                    f"loan under this oracle's key. A loan arranged by hand "
+                    f"never passed a relay; pass --allow-unlisted if that is "
+                    f"the case.")
+            watching = body.get("repayment_scan") is not None
+            if watching and ref is None and body.get("now") is not None:
+                ref = float(body["now"])
+            stale = [t for t in hit
+                     if watching and ref is not None
+                     and str(t.get("status", "")) == "live"
+                     and float(t.get("repay_checked_at") or 0) < ref]
+            if not stale:
+                break
+            if time.monotonic() >= deadline:
+                raise SystemExit(
+                    f"REFUSED: the book at {self.book} has not checked "
+                    f"Sequentia for a repayment of this loan since it was "
+                    f"asked, {self.BOOK_SCAN_WAIT}s ago. Its last word may "
+                    f"predate a repayment; ask again once it has caught up.")
+            time.sleep(self.BOOK_SCAN_POLL)
         for tk in hit:
             if (tk.get("repaid_txid") or tk.get("repay_txid")
                     or tk.get("claim_txid") or tk.get("secret_t")
@@ -922,12 +976,31 @@ class Oracle:
                     f"justified.")
         return hit[0]
 
-    def _repayment_absent_on_chain(self, loan, take=None):
+    def _repayment_absent_on_chain(self, loan, take=None, take_auth="",
+                                   offer_lots=1, prevault_txid="",
+                                   prevault_vout=""):
         """Verify directly on the configured Sequentia node that `loan` has
         neither an unspent repayment output nor a claimed repayment revealing
-        the payment preimage."""
+        the payment preimage.
+
+        The repayment address is built from the borrower's Sequentia payout,
+        and that is in no Bitcoin script: the lender asking for the seizure
+        could name any program there, and a check run against an address
+        nobody paid finds nothing. So it is read only from the borrower's own
+        signed acceptance of the take, under the key the vault names, and
+        when that cannot be done the seizure is refused rather than judged
+        without the check."""
         from pignus import btc_collateral as _BC
         ln = _BC.loan_from_dict(loan)
+        try:
+            _BC.borrower_payout_from_take(ln, take_auth, offer_lots=offer_lots,
+                                          prevault_txid=prevault_txid,
+                                          prevault_vout=prevault_vout)
+        except ValueError as e:
+            raise SystemExit(
+                f"REFUSED: this loan's repayment address cannot be derived "
+                f"from anything the borrower signed, so Sequentia cannot be "
+                f"checked for a repayment of it: {e}")
         repay_txid = (take or {}).get("repay_txid") or (take or {}).get("repaid_txid")
         repay_vout = int((take or {}).get("repay_vout", 0) or 0)
         try:
@@ -954,7 +1027,7 @@ class Oracle:
     def sign_seizure(self, sighash: bytes, market: str, strike: int,
                      loan=None, offer_sig="", offer_lots=1, loan_scale=None,
                      max_age=600, allow_stale=False, allow_unlisted=False,
-                     require_offer=True):
+                     take_auth="", prevault_txid="", prevault_vout=""):
         """Co-sign a native-BTC seizure, and publish what justified it.
 
         Tier B has no covenant: the Bitcoin script asks only for the lender's
@@ -1004,7 +1077,12 @@ class Oracle:
             self._daemon_agrees(market)
         matched_take = None
         if loan:
-            if self.node is None and not self.book and not allow_unlisted and require_offer:
+            # Whether the borrower has repaid is a separate question from
+            # whether the strike is pinned, and an operator vouching for the
+            # one (--allow-unpinned-strike) has said nothing about the other.
+            # Only --allow-unlisted -- this loan is not on any book, and the
+            # operator has checked it by hand -- waives having neither.
+            if self.node is None and not self.book and not allow_unlisted:
                 raise SystemExit(
                     "REFUSED: neither `rpc` nor `book` is configured, so this "
                     "oracle cannot check whether the borrower has already "
@@ -1013,7 +1091,10 @@ class Oracle:
             if self.book and not allow_unlisted:
                 matched_take = self._take_is_live(loan)
             if self.node is not None:
-                self._repayment_absent_on_chain(loan, take=matched_take)
+                self._repayment_absent_on_chain(
+                    loan, take=matched_take, take_auth=take_auth,
+                    offer_lots=offer_lots, prevault_txid=prevault_txid,
+                    prevault_vout=prevault_vout)
         att = self.latest.get(market) or self.log.latest(market)
         if att is None:
             raise SystemExit(f"this oracle has signed no price for {market}; "
@@ -1493,7 +1574,9 @@ def main():
                          "stops the lender naming any strike they like and "
                          "having a healthy loan judged against it. Only for a "
                          "loan arranged entirely by hand, where the operator "
-                         "is the one vouching for the terms")
+                         "is the one vouching for the terms. It says nothing "
+                         "about repayment: with neither `rpc` nor `book`, "
+                         "--allow-unlisted is still needed")
     ap.add_argument("--market", help="with --sign-seize: the market the "
                                      "request's loan must name; one that "
                                      "names another is refused")
@@ -1509,7 +1592,10 @@ def main():
                          "install, where no attestation log exists yet")
     ap.add_argument("--allow-unlisted", action="store_true",
                     help="with --sign-seize: co-sign without asking the "
-                         "configured book whether the loan is still open")
+                         "configured book whether the loan is still open, and "
+                         "without either `rpc` or `book` to check a "
+                         "repayment against. A configured `rpc` is still "
+                         "asked")
     ap.add_argument("--keyfile",
                     help="with --sign-seize and a `signer` configuration: the "
                          "signer's key file, read for this command only")
@@ -1676,7 +1762,9 @@ def main():
                              max_age=args.max_age,
                              allow_stale=args.allow_stale,
                              allow_unlisted=args.allow_unlisted,
-                             require_offer=not args.allow_unpinned_strike)
+                             take_auth=str(req.get("take_auth") or ""),
+                             prevault_txid=req.get("prevault_txid", ""),
+                             prevault_vout=req.get("prevault_vout", ""))
         print(json.dumps(rec, indent=2))
         print(f"pignus-oracle: co-signed, and published in {o.seizures.path}",
               file=sys.stderr)

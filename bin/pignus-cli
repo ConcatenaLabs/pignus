@@ -4306,10 +4306,11 @@ def cmd_btc_seize_sighash(args):
             print(f"could not fetch the take from the book: {e}", file=sys.stderr)
     if "take_auth" not in req:
         print("this request carries no borrower acceptance (`take_auth`), so "
-              "nothing shows the strike is the one the borrower agreed to. An "
-              "oracle should refuse it, and will unless its operator passes "
-              "--allow-unpinned-strike. Give --book so it can be fetched from "
-              "the take.", file=sys.stderr)
+              "nothing shows the strike is the one the borrower agreed to, and "
+              "nothing gives the borrower's own payout to look for a repayment "
+              "at. An oracle should refuse it, and one that checks Sequentia "
+              "will, whatever its operator passes. Give --book so it can be "
+              "fetched from the take.", file=sys.stderr)
     if not req["offer_sig"]:
         print("this ticket carries no lender-signed offer, so nothing pins the "
               "strike this asks an oracle to judge against. An oracle should "
@@ -5113,11 +5114,36 @@ def cmd_btc_respond(args):
     RESPONDER_UNFUNDED_SIGNED_TTL = 900
     RESPONDER_SIGNED_TTL = 6 * 3600
 
+    def _own_funding_seen(have, tk, offer):
+        """Whether THIS key's own Bitcoin node shows the pre-vault funded:
+        True or False when it could be asked, None when it could not (no
+        node, no outpoint on record, or the node failed to answer)."""
+        if btc_node is None or not have.get("prevault_txid"):
+            return None
+        try:
+            loan_obj = (loan_for(offer, tk or have, have) if offer
+                        else loan_from_dict(have["loan"]))
+            ok, _ = collateral_committed(
+                btc_node, loan_obj, have["prevault_txid"],
+                int(have.get("prevault_vout", 0)), min_conf=0)
+            return bool(ok)
+        except Exception:                               # noqa: BLE001
+            return None
+
     def _signed_lease_active(have, tk, offer, now_ts, seq_now):
+        """Whether a take this key signed a release for still holds its lot.
+
+        The relay's word that a take is `expired` is a claim about Bitcoin --
+        "its funding never came" -- and the relay reaches that word from a
+        node of its own, which can miss an output for a moment. Believing it
+        while the collateral sits on chain would free a lot this key has
+        already signed away, and the next take of the offer would be signed
+        too. So `expired` is checked against this key's own node first, and
+        a node that cannot answer keeps the lot held."""
         if have.get("written_off"):
             return False
         st = str((tk or {}).get("status", ""))
-        if st in ("aborted", "refunded", "expired"):
+        if st in ("aborted", "refunded"):
             return False
         d_refund = int(((have.get("loan") or (tk or {}).get("loan") or {})
                         .get("d_refund")) or 0)
@@ -5125,27 +5151,22 @@ def cmd_btc_respond(args):
             return False
         signed_at = int(have.get("signed_at") or (tk or {}).get("signed_at")
                         or (tk or {}).get("created") or 0)
-        if not signed_at:
-            return True
-        age = now_ts - signed_at
+        age = now_ts - signed_at if signed_at else 0
         if age > RESPONDER_SIGNED_TTL:
             return False
-        if age <= RESPONDER_UNFUNDED_SIGNED_TTL:
+        if st == "expired":
+            seen = _own_funding_seen(have, tk, offer)
+            if seen is not None:
+                return seen
+            # Nothing of our own to ask. A node that failed to answer is not
+            # evidence the funding is gone; with no node at all, the relay's
+            # word is the only one there is.
+            return btc_node is not None and bool(have.get("prevault_txid"))
+        if not signed_at or age <= RESPONDER_UNFUNDED_SIGNED_TTL:
             return True
         if (tk or {}).get("btc_funded"):
             return True
-        if btc_node is not None and have.get("prevault_txid"):
-            try:
-                loan_obj = (loan_for(offer, tk or have, have) if offer
-                            else loan_from_dict(have["loan"]))
-                ok, _ = collateral_committed(
-                    btc_node, loan_obj, have["prevault_txid"],
-                    int(have.get("prevault_vout", 0)), min_conf=0)
-                if ok:
-                    return True
-            except Exception:                           # noqa: BLE001
-                pass
-        return False
+        return bool(_own_funding_seen(have, tk, offer))
 
     def lots_committed(offers, except_take=None, include_signed=True):
         """How many lots of each offer this responder has already committed,

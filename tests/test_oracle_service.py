@@ -655,9 +655,10 @@ def main():
             """A seizure request for a loan on this oracle, with `over`
             changed. Every field is written by `seize_request`, including the
             sighash rebuilt from these very terms, so a refusal is for the
-            property changed and nothing else. No lender-signed offer: the
-            checks below pass --allow-unpinned-strike, which is what an
-            operator co-signing a loan arranged by hand is claiming."""
+            property changed and nothing else. No lender-signed offer and no
+            book or node: the checks below pass --allow-unpinned-strike and
+            --allow-unlisted, which is what an operator co-signing a loan
+            arranged by hand is claiming."""
             loan = BC.loan_from_dict({**seize_base, **over})
             req = BC.seize_request(loan, "aa" * 32, 0,
                                    b"\x00\x14" + b"\xee" * 20, 1000)
@@ -668,7 +669,8 @@ def main():
 
         def seize(rp, *extra):
             return run_oracle(cfg_path, "--sign-seize", "--request", rp,
-                              "--allow-unpinned-strike", *extra)
+                              "--allow-unpinned-strike", "--allow-unlisted",
+                              *extra)
 
         # A bare sighash is 32 bytes somebody else computed. This key also
         # signs format-2 price attestations, whose signed message is a 32-byte
@@ -709,6 +711,12 @@ def main():
         r = run_oracle(cfg_path, "--sign-seize", "--request", rp)
         check("a request with no lender-signed offer needs the operator's "
               "--allow-unpinned-strike", r.returncode != 0, r.stderr[-200:])
+        r = run_oracle(cfg_path, "--sign-seize", "--request", rp,
+                       "--allow-unpinned-strike")
+        check("vouching for the strike does not waive checking for a "
+              "repayment: with neither rpc nor book it is still refused",
+              r.returncode != 0 and "neither `rpc` nor `book`" in r.stderr,
+              r.stderr[-240:])
         rp, req = request()
         r = seize(rp)
         check("a genuine seizure is co-signed", r.returncode == 0,
@@ -736,7 +744,7 @@ def main():
             rp = os.path.join(work, f"seize-{who.replace(' ', '-')}.json")
             json.dump(req, open(rp, "w"))
             r = run_oracle(cfg_path, "--sign-seize", "--request", rp,
-                           "--allow-unpinned-strike")
+                           "--allow-unpinned-strike", "--allow-unlisted")
             named = "this oracle's key is" in r.stderr
             if refused_for_key:
                 check("a request naming another oracle's key is refused",
@@ -1096,6 +1104,53 @@ def test_seize_refuses_repaid_loan():
               "do not block a genuine seizure",
               r.returncode == 0, r.stderr[-240:])
 
+        # 4b. The BORROWER publishes an offer of their own, under a lender key
+        # of their own, whose `loan` carries this loan's payment hash and
+        # commitment -- and takes it, leaving the take at `requested` for
+        # ever. Matched on the borrower's key and a hash anyone can copy, that
+        # take used to read as this loan's, and "not live" held off every
+        # seizure of it.
+        asec = A.new_secret()
+        a_x = A.xonly_pubkey(asec).hex()
+        bait = dict(offer_loan, lender_x=a_x, lender_prog="ab" * 20,
+                    payment_hash=phash, h_w=h_w, borrower_x=borrower_x)
+        bait_sig = R.sign_offer(asec, bait, "GOLD/USDX", 1)
+        c_bo, bo = post_book("/v1/btc/offers", {
+            "loan": bait, "lots": 1, "market": "GOLD/USDX",
+            "offer_sig": bait_sig})
+        check("the borrower's own offer is listed", c_bo == 200, str(bo))
+        check("without the payment hash or commitment its signature does not "
+              "cover", "payment_hash" not in bo.get("loan", {})
+              and "h_w" not in bo.get("loan", {}), str(bo.get("loan"))[:200])
+        h_w2 = hashlib.sha256(A.new_secret()).hexdigest()
+        bptx = "79" * 32
+        bln = BC.loan_from_dict(dict(bo["loan"], borrower_x=borrower_x, h_w=h_w2,
+                                     borrower_prog="dd" * 20, borrower_ver=0))
+        c_bt, bt = post_book("/v1/btc/take", {
+            "btc_offer_id": bo["btc_offer_id"], "borrower_x": borrower_x,
+            "borrower_seq_spk": "0014" + "dd" * 20,
+            "borrower_prog": "dd" * 20, "borrower_ver": 0,
+            "h_w": h_w2, "w_seq": 0, "prevault_txid": bptx, "prevault_vout": 0,
+            "prevault_value": str(bln.prevault_value()),
+            "reclaim_dest": dest, "reclaim_fee": 3000,
+            "take_auth": R.sign_take(
+                bsec, btc_offer_id=bo["btc_offer_id"], borrower_x=borrower_x,
+                h_w=h_w2, borrower_prog="dd" * 20, borrower_ver=0,
+                prevault_txid=bptx, prevault_vout=0)})
+        check("and taken by the same borrower, parked at `requested`",
+              c_bt == 200 and bt.get("status") == "requested", str(bt)[:200])
+        c_bh, _ = post_book("/v1/btc/hash", {
+            "take_id": bt["take_id"], "payment_hash": phash,
+            "adaptor_point": apoint,
+            "auth": R.sign_report(asec, R.HASH_TAG, bt["take_id"],
+                                  payment_hash=phash, adaptor_point=apoint)})
+        check("the real loan's hash cannot be reported onto it either",
+              c_bh != 200, str(c_bh))
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
+                       "--book", book_url, "--rpc", seq_url)
+        check("a borrower's spoofed take does not hold off the seizure of the "
+              "real, live, unpaid loan", r.returncode == 0, r.stderr[-240:])
+
         # 5. Unreachable Sequentia RPC fails closed.
         r = run_oracle(ocfg_path, "--sign-seize", "--request", rp,
                        "--rpc", "http://127.0.0.1:1", "--allow-unlisted")
@@ -1159,6 +1214,46 @@ def test_seize_refuses_repaid_loan():
         check("direct Sequentia --rpc finds a confirmed unspent repayment via "
               "scantxoutset with no borrower report",
               r.returncode != 0 and repay_txid in r.stderr, r.stderr[-240:])
+
+        # The borrower's payout is in no Bitcoin script, so a request can name
+        # any program there with the sighash unchanged. With no lender-signed
+        # offer (--allow-unpinned-strike), nothing upstream checked it: a
+        # wrong one pointed the repayment check at an address nobody paid,
+        # and an omitted one skipped the address checks entirely.
+        def unpinned(**loan_over):
+            q = dict(req, offer_sig="", loan=dict(req["loan"], **loan_over))
+            q["sighash"] = BC.seize_sighash(
+                BC.loan_from_dict(q["loan"]), vtxid, 0,
+                b"\x00\x14" + b"\xee" * 20, 1000).hex()
+            path = os.path.join(work, f"seize-unpinned-{len(loan_over)}-"
+                                      f"{loan_over.get('borrower_prog', 'x')[:4]}.json")
+            json.dump(q, open(path, "w"))
+            return run_oracle(ocfg_path, "--sign-seize", "--request", path,
+                              "--rpc", seq_url, "--allow-unlisted",
+                              "--allow-unpinned-strike")
+
+        r = unpinned()
+        check("an unpinned request is still read at the address the borrower "
+              "signed, and the repayment there refuses it",
+              r.returncode != 0 and repay_txid in r.stderr, r.stderr[-240:])
+        r = unpinned(borrower_prog="ab" * 20)
+        check("a borrower_prog the lender substituted is refused, not checked "
+              "at an address nobody paid",
+              r.returncode != 0 and "cannot be derived" in r.stderr,
+              r.stderr[-240:])
+        r = unpinned(borrower_prog="")
+        check("and an omitted one is refused rather than skipping the check",
+              r.returncode != 0 and "cannot be derived" in r.stderr,
+              r.stderr[-240:])
+        q = dict(req, offer_sig="", take_auth="")
+        path = os.path.join(work, "seize-unpinned-noauth.json")
+        json.dump(q, open(path, "w"))
+        r = run_oracle(ocfg_path, "--sign-seize", "--request", path,
+                       "--rpc", seq_url, "--allow-unlisted",
+                       "--allow-unpinned-strike")
+        check("and so is one with no borrower acceptance to read it from",
+              r.returncode != 0 and "cannot be derived" in r.stderr,
+              r.stderr[-240:])
 
         # Now the lender claims the repayment on Sequentia (spending the UTXO
         # and revealing `t` in the witness) while omitting POST /v1/btc/claimed

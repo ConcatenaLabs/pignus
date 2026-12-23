@@ -1008,6 +1008,47 @@ class Book:
             self._save()
             return rec
 
+    def update_btc_take_if(self, take_id, status, **fields):
+        """Write `fields` onto a take only while it is still at `status`.
+
+        For the writes a WATCHER makes from what it read a moment ago: the
+        take may have moved on since -- a lender reporting the principal
+        paid, a loan going live -- and a write decided on the older status
+        must not land on the newer one. Returns the record, or None when the
+        take is gone or has moved.
+        """
+        with self._lock:
+            rec = self.btc_takes.get(take_id)
+            if rec is None or (rec.get("status") or "requested") != status:
+                return None
+            rec.update(fields)
+            rec["updated"] = int(time.time())
+            self._save()
+            return dict(rec)
+
+    def expire_unfunded_signed(self, take_id, ttl, now=None):
+        """Expire a `signed` take whose Bitcoin funding never appeared, in one
+        step under the lock: only while it is still `signed`, still not seen
+        funded, and more than `ttl` seconds past its signing. `expired` is
+        terminal and reachable from any status, so a check made outside the
+        lock could end a take that had gone live in the meantime. Returns
+        True when it expired the take."""
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            rec = self.btc_takes.get(take_id)
+            if rec is None or rec.get("status") != "signed" \
+                    or rec.get("btc_funded"):
+                return False
+            signed_age = now - int(rec.get("signed_at")
+                                   or rec.get("created", now))
+            if not ttl or signed_age <= int(ttl):
+                return False
+            rec["status"] = "expired"
+            rec["expired_at"] = now
+            rec["updated"] = now
+            self._save()
+            return True
+
     def list_btc_takes(self, offer_id=None, status=None):
         """The takes, as COPIES: a caller that annotates a view must not be
         annotating the book."""
