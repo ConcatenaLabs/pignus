@@ -1144,12 +1144,14 @@ other RPC failure is a refusal too.
 
 A take marked `repaid` after one confirmation is not marked for good: the
 book looks at it again on every pass, and when the repayment is no longer
-unspent, claimed or physically in the mempool (one back there after the
-deadline does not count against a seizure, but is not gone either) -- every
-check complete -- a reorg has
-undone it, and the take goes back to `live` (`repay_reorged` records what was
-undone), so a seizure is not blocked for ever by a block that no longer
-exists. A node that cannot answer never does this.
+unspent, claimed or physically in the mempool -- every check complete -- a
+reorg has undone it, and the take goes back to `live` (`repay_reorged`
+records what was undone), so a seizure is not blocked for ever by a block
+that no longer exists. While a post-deadline repayment sits in the mempool,
+a direct chain check ignores unconfirmed post-deadline repayments, whereas
+the book keeps the take `repaid` (and a book-backed oracle therefore refuses
+seizure) until the transaction confirms or leaves the mempool. A node that
+cannot answer never does this.
 
 The request also carries the lender's signed offer and the borrower's
 acceptance of it, which pin the strike (*Native BTC collateral* above says

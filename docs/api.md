@@ -1416,11 +1416,12 @@ it `repaid` is nowhere -- not unspent, not claimed in any walked block, not
 physically in the mempool, with every check complete -- a reorg has undone it:
 the take goes back to the status it was repaid from (`live` or `disbursed`),
 its `repay_txid`, `repay_vout` and `repaid_txid` are cleared, and
-`repay_reorged` records what was undone. Physically: a repayment back in the
-mempool after `repay_deadline` does not count against a seizure (a
-zero-confirmation repayment only does before the deadline), but it is not
-gone either, so the take stays `repaid` -- and a `live` take's hint stays --
-until it confirms or leaves the mempool. A node that cannot be asked, or a
+`repay_reorged` records what was undone. Physically: a direct chain check
+treats an unconfirmed repayment in the mempool after `repay_deadline` as
+ineligible (only confirmed repayments count past the deadline), whereas the
+book keeps the take `repaid` -- and a `live` take's hint stays, so a
+book-backed oracle refuses seizure -- until that transaction confirms or
+leaves the mempool. A node that cannot be asked, or a
 scan that cannot complete, never does this. A claim's `secret_t`, read off the
 chain and checked against the loan's payment hash, is recorded once the claim
 has a confirmation; until it is, a `claimed` take is still watched and the

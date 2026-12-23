@@ -1592,6 +1592,10 @@ def find_claim_in_blocks(node, payment_hash, lo, hi, block_cache=None,
                 f"asked for block {bh} at height {h}, the node answered with "
                 f"{block.get('hash')}")
         above = block.get("previousblockhash")
+        if h > 0 and not above:
+            raise RepaymentScanIncomplete(
+                f"block {bh} at height {h} did not report previousblockhash; "
+                f"chain continuity cannot be verified")
         if walked is not None:
             walked[h] = (bh, above)
         for tx in block.get("tx", []):
@@ -1618,7 +1622,7 @@ def check_walk_anchor(walked, covered, lo):
     got = (walked or {}).get(int(lo))
     if got is None:
         return
-    if got[1] is not None and got[1] != covered[1]:
+    if not got[1] or got[1] != covered[1]:
         raise RepaymentScanIncomplete(
             f"block {int(lo)} no longer follows the watermark's block "
             f"{covered[1]} at height {int(covered[0])}: the chain below this "
@@ -1722,7 +1726,9 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
     want = int(loan.debt)
     desc = node.getdescriptorinfo(f"raw({spk})")["descriptor"]
     res = scan_utxos(node, [desc])
-    sc_tip = int(res.get("height", 0) or tip)
+    sc_height = int(res.get("height", 0) or 0)
+    sc_best = res.get("bestblock")
+    sc_tip = sc_height or tip
     for u in res["unspents"]:
         if u.get("asset") not in (None, loan.debt_asset):
             continue
@@ -1746,35 +1752,54 @@ def repayment_on_chain(node, loan, repay_txid=None, repay_vout=0,
         got = _mempool_repayment(mem_txs, loan, spk, want)
         if got is not None:
             return got
-    window_floor = max(0, tip - int(scan_depth) + 1)
+    # Re-read the chain tip after scantxoutset and mempool reads: if a claim
+    # confirmed in a block that landed between getblockcount() and the UTXO
+    # scan, the historical walk must reach at least sc_tip (and verify the
+    # UTXO scan's bestblock still sits on the walked chain) so that block
+    # cannot fall between the UTXO scan and the walk.
+    walk_tip = max(tip, sc_tip, int(node.getblockcount()))
+    window_floor = max(0, walk_tip - int(scan_depth) + 1)
     need = None if since_height is None else max(0, int(since_height))
     floor = window_floor if need is None else max(need, window_floor)
     seen = {} if walked is None else walked
-    hit = find_claim_in_blocks(node, phash, floor, tip, block_cache, walked=seen)
+    hit = find_claim_in_blocks(node, phash, floor, walk_tip, block_cache,
+                               walked=seen)
     if hit is not None:
         h, tx, vin, secret = hit
         return {"state": "claimed",
                 "txid": str(vin.get("txid") or "").lower(),
                 "vout": int(vin.get("vout", 0) or 0),
                 "claim_txid": tx["txid"], "secret_t": secret.hex(),
-                "confirmations": tip - h + 1, "height": h}
+                "confirmations": walk_tip - h + 1, "height": h}
+    if sc_best:
+        if sc_tip in seen:
+            if seen[sc_tip][0] != sc_best:
+                raise RepaymentScanIncomplete(
+                    f"the chain changed after scantxoutset: UTXO scan saw "
+                    f"block {sc_best} at height {sc_tip}, but the block walk "
+                    f"examined {seen[sc_tip][0]}")
+        elif node.getblockhash(sc_tip) != sc_best:
+            raise RepaymentScanIncomplete(
+                f"the chain changed after scantxoutset: UTXO scan saw "
+                f"block {sc_best} at height {sc_tip}, which is no longer on "
+                f"the active chain")
     if need is None:
         raise RepaymentScanIncomplete(
             "no repayment found, but the height this loan started at is not "
             "known, so a claim older than the "
-            f"{tip - floor + 1} block(s) walked cannot be ruled out")
-    if need > tip:
+            f"{walk_tip - floor + 1} block(s) walked cannot be ruled out")
+    if need > walk_tip:
         through = None if covered is None else int(covered[0])
-        if not (through == tip and need == tip + 1
-                and node.getblockhash(tip) == covered[1]):
+        if not (through == walk_tip and need == walk_tip + 1
+                and node.getblockhash(walk_tip) == covered[1]):
             raise RepaymentScanIncomplete(
-                f"no repayment found, but this node's tip {tip} is below "
+                f"no repayment found, but this node's tip {walk_tip} is below "
                 f"block {need}, where the search was to start: a node behind "
                 f"the chain this loan was recorded on cannot rule a claim out")
         return None
     if floor > need:
         raise RepaymentScanIncomplete(
-            f"no repayment found in blocks {floor}..{tip}, but this loan could "
+            f"no repayment found in blocks {floor}..{walk_tip}, but this loan could "
             f"have been repaid and claimed from block {need}: the "
             f"{int(scan_depth)}-block window does not reach back that far")
     check_walk_anchor(seen, covered, need)

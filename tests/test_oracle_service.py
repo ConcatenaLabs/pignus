@@ -908,7 +908,21 @@ def test_seize_refuses_repaid_loan():
             elif m == "getblock":
                 bh = p[0]
                 hit = next((b for b in seq_state["blocks"] if b["hash"] == bh), None)
-                res = hit if hit else {"hash": bh, "height": 0, "tx": []}
+                if hit is not None:
+                    res = dict(hit)
+                    if res.get("height", 0) > 0 and "previousblockhash" not in res:
+                        ph = res["height"] - 1
+                        prev_hit = next((b for b in seq_state["blocks"] if b["height"] == ph), None)
+                        res["previousblockhash"] = prev_hit["hash"] if prev_hit else ("%064x" % ph)
+                else:
+                    try:
+                        h = int(bh, 16)
+                    except ValueError:
+                        h = 0
+                    res = {"hash": bh, "height": h, "tx": []}
+                    if h > 0:
+                        prev_hit = next((b for b in seq_state["blocks"] if b["height"] == h - 1), None)
+                        res["previousblockhash"] = prev_hit["hash"] if prev_hit else ("%064x" % (h - 1))
             else:
                 err = {"code": -32601, "message": m}
             raw = json.dumps({"result": res, "error": err, "id": req.get("id")}).encode()

@@ -162,7 +162,11 @@ class FakeSeq:
         return "%064x" % h
 
     def getblock(self, bh, verbosity=2):
-        return {"hash": bh, "tx": []}
+        h = int(bh, 16)
+        b = {"hash": bh, "height": h, "tx": []}
+        if h > 0:
+            b["previousblockhash"] = "%064x" % (h - 1)
+        return b
 
     def gettxout(self, txid, vout, mempool=True):
         return None
@@ -755,7 +759,11 @@ def scanner_cases():
         if m == "getblockhash":
             return "%064x" % int(params[0])
         if m == "getblock":
-            return {"hash": params[0], "height": state["tip"], "tx": []}
+            h = int(params[0], 16)
+            b = {"hash": params[0], "height": h, "tx": []}
+            if h > 0:
+                b["previousblockhash"] = "%064x" % (h - 1)
+            return b
         if m == "getblockheader":
             h = int(params[0], 16)
             return {"hash": params[0], "height": h,
@@ -2069,8 +2077,11 @@ def repaid_report_secret_case():
             return "%064x" % int(params[0])
         if m == "getblock":
             h = int(params[0], 16)
-            return {"hash": params[0], "height": h,
-                    "tx": list(state["blocks"].get(h, []))}
+            b = {"hash": params[0], "height": h,
+                 "tx": list(state["blocks"].get(h, []))}
+            if h > 0:
+                b["previousblockhash"] = "%064x" % (h - 1)
+            return b
         raise RuntimeError(f"method {m} not served here")
 
     try:
@@ -2110,6 +2121,74 @@ def repaid_report_secret_case():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def moving_tip_and_missing_parent_cases():
+    print("\n== a moving tip during UTXO scan or a missing previousblockhash fails closed ==")
+    p = Party()
+    loan = p.loan()
+
+    # 1. A non-genesis block without previousblockhash must raise, not pass.
+    node_noparent = ChainSeq(tip=10_000)
+    orig_getblock = node_noparent.getblock
+
+    def _drop_parent(bh, verbosity=2):
+        b = dict(orig_getblock(bh, verbosity))
+        if b.get("height", 0) == 9_999:
+            b.pop("previousblockhash", None)
+        return b
+
+    node_noparent.getblock = _drop_parent
+    raised = False
+    try:
+        BC.repayment_on_chain(node_noparent, loan, since_height=9_995,
+                              scan_depth=20)
+    except BC.RepaymentScanIncomplete:
+        raised = True
+    check("a non-genesis block missing previousblockhash raises "
+          "RepaymentScanIncomplete", raised)
+
+    # 2. A claim confirming in tip+1 while scantxoutset runs is caught, not missed.
+    node_move = ChainSeq(tip=10_000)
+    orig_scan = node_move.scantxoutset
+
+    def _advance_on_scan(action, scanobjects):
+        node_move.tip = 10_001
+        node_move.blocks[10_001] = [claim_tx("ee" * 32, "11" * 32, p.t)]
+        res = dict(orig_scan(action, scanobjects))
+        res["height"] = 10_001
+        res["bestblock"] = node_move.getblockhash(10_001)
+        return res
+
+    node_move.scantxoutset = _advance_on_scan
+    got = BC.repayment_on_chain(node_move, loan, since_height=9_995,
+                                scan_depth=20)
+    check("a claim confirming in block tip+1 during scantxoutset is found "
+          "by the block walk",
+          got is not None and got.get("state") == "claimed"
+          and got.get("height") == 10_001
+          and got.get("secret_t") == p.t.hex(),
+          str(got))
+
+    # 3. A scantxoutset bestblock mismatch against the walked chain raises.
+    node_reorg = ChainSeq(tip=10_000)
+    orig_scan2 = node_reorg.scantxoutset
+
+    def _stale_bestblock(action, scanobjects):
+        res = dict(orig_scan2(action, scanobjects))
+        res["height"] = 10_000
+        res["bestblock"] = "ff" * 32
+        return res
+
+    node_reorg.scantxoutset = _stale_bestblock
+    raised_best = False
+    try:
+        BC.repayment_on_chain(node_reorg, loan, since_height=9_995,
+                              scan_depth=20)
+    except BC.RepaymentScanIncomplete:
+        raised_best = True
+    check("a scantxoutset bestblock differing from the walked block raises "
+          "RepaymentScanIncomplete", raised_best)
+
+
 def main():
     oracle_mod = load("pignus_oracle_guards", os.path.join(BIN, "pignus-oracle"))
     pignusd = load("pignusd_guards", os.path.join(BIN, "pignusd"))
@@ -2124,6 +2203,7 @@ def main():
     coverage_cases(pignusd, oracle_mod)
     reorg_cases(pignusd)
     watermark_cases(pignusd, oracle_mod)
+    moving_tip_and_missing_parent_cases()
     prune_secret_cases()
     late_mempool_cases(pignusd)
     client_cap_cases(pignusd)
