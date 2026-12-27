@@ -61,16 +61,134 @@ class BeaconChain:
         self.key = bytes.fromhex(key) if isinstance(key, str) else bytes(key)
         self.asset = (asset or "").lower() or None
         self.epochs = []
+        self._by_program = {}
+        self._verified_epochs = ()
+        self._loaded_records = ()
+        self._loaded_key = None
         self.coins = {}          # (txid, vout) -> coin dict
         self.broadcast = []      # recent rotation txids, newest last
         self.checked_at = 0.0
 
     # ---------------------------------------------------------------- log
 
+    @staticmethod
+    def _record_fingerprint(d):
+        """Immutable snapshot of the exact fields `AF.beacon_epochs` reads,
+        avoiding deep-copying arbitrary nested metadata or aliasing caller dicts."""
+        if type(d) is not dict:
+            return None
+        vals = (
+            d.get("key", ""),
+            d.get("epoch"),
+            d.get("nonce"),
+            d.get("program"),
+            d.get("from"),
+            d.get("signature"),
+            d.get("time", 0),
+        )
+        if not all(type(v) in (type(None), str, int, bool) for v in vals):
+            return None
+        return vals
+
+    @staticmethod
+    def _epoch_dicts(verified):
+        return [
+            {"epoch": n, "nonce": nonce, "program": prog, "from": frm,
+             "signature": sig, "time": ts}
+            for (n, nonce, prog, frm, sig, ts) in verified
+        ]
+
+    @staticmethod
+    def _freeze_epochs(epochs):
+        return tuple(
+            (e["epoch"], e["nonce"], e["program"], e["from"], e["signature"], e["time"])
+            for e in epochs
+        )
+
+    @staticmethod
+    def _snapshot_record(d):
+        if type(d) is not dict:
+            return d, None
+        fp = BeaconChain._record_fingerprint(d)
+        if fp is None:
+            return dict(d), None
+        snap = {
+            "key": fp[0], "epoch": fp[1], "nonce": fp[2], "program": fp[3],
+            "from": fp[4], "signature": fp[5], "time": fp[6],
+        }
+        return snap, fp
+
     def load(self, records):
-        self.epochs = AF.beacon_epochs(self.key, records)
-        self._by_program = {e["program"].hex(): e for e in self.epochs}
+        snaps = []
+        fps = []
+        for d in records:
+            snap, fp = self._snapshot_record(d)
+            snaps.append(snap)
+            fps.append(fp)
+        fps = tuple(fps)
+        key = bytes(self.key)
+        prefix = len(self._loaded_records)
+        if (
+            prefix
+            and self._loaded_key == key
+            and len(fps) >= prefix
+            and None not in fps[:prefix]
+            and fps[:prefix] == self._loaded_records
+        ):
+            if len(fps) == prefix:
+                epochs = self._epoch_dicts(self._verified_epochs)
+                self.epochs = epochs
+                self._by_program = {e["program"].hex(): e for e in epochs}
+                return self.epochs
+            epochs = self._extend_epochs(key, snaps[prefix:])
+        else:
+            epochs = AF.beacon_epochs(key, snaps)
+        verified = self._freeze_epochs(epochs)
+        loaded = fps if None not in fps else ()
+        by_program = {e["program"].hex(): e for e in epochs}
+        self._verified_epochs = verified
+        self._loaded_records = loaded
+        self._loaded_key = key if loaded else None
+        self.epochs = epochs
+        self._by_program = by_program
         return self.epochs
+
+    def _extend_epochs(self, key, new_records):
+        """Validate `new_records` appended after the already-verified prefix in
+        `self._verified_epochs`, mirroring `AF.beacon_epochs` exactly without
+        re-verifying prior epochs."""
+        out = self._epoch_dicts(self._verified_epochs)
+        seen = {e["program"] for e in out}
+        key_hex = key.hex()
+        for d in new_records:
+            if str(d.get("key", "")).lower() != key_hex:
+                raise ValueError("a beacon record names another key")
+            n = int(d["epoch"])
+            nonce = bytes.fromhex(d["nonce"])
+            prog = bytes.fromhex(d["program"])
+            if n != len(out):
+                raise ValueError(f"beacon epoch {n} where {len(out)} was expected")
+            if AF.beacon_program(key, nonce) != prog:
+                raise ValueError(f"beacon epoch {n}: its program is not its nonce's")
+            if n == 0:
+                frm, sig = None, None
+                if d.get("from") or d.get("signature"):
+                    raise ValueError("beacon epoch 0 is not a rotation")
+            else:
+                frm = bytes.fromhex(d["from"])
+                sig = bytes.fromhex(d["signature"])
+                if frm != out[-1]["program"]:
+                    raise ValueError(f"beacon epoch {n} rotates from a program that "
+                                     f"is not epoch {n - 1}'s")
+                if prog in seen:
+                    raise ValueError(f"beacon epoch {n} returns to an old program")
+                if not AF.rotation_verify(key, frm, prog, sig):
+                    raise ValueError(f"beacon epoch {n}: the rotation signature "
+                                     f"does not verify")
+            out.append({"epoch": n, "nonce": nonce, "program": prog, "from": frm,
+                        "signature": sig, "time": int(d.get("time", 0))})
+            seen.add(prog)
+        return out
 
     @property
     def current(self):

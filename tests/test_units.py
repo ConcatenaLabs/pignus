@@ -884,6 +884,88 @@ def test_at_risk_stamp_and_meta():
           Book(path).meta.get("last_height") == 4242)
 
 
+def test_beacon_chain_incremental_load():
+    print("beacon chain incremental verification cache")
+    from pignus.beacon import BeaconChain
+    from pignus.sequentia_oracle import attestation as AF
+
+    sec = bytes.fromhex("11" * 32)
+    key = AF.xonly_pubkey(sec)
+    n0 = bytes.fromhex("a0" * 32)
+    p0 = AF.beacon_program(key, n0)
+    r0 = json.loads(AF.beacon_record(key, 0, n0, time=100))
+
+    n1 = bytes.fromhex("a1" * 32)
+    p1 = AF.beacon_program(key, n1)
+    s1 = AF.rotation_sign(sec, p0, p1)
+    r1 = json.loads(AF.beacon_record(key, 1, n1, frm=p0, signature=s1, time=200))
+
+    n2 = bytes.fromhex("a2" * 32)
+    p2 = AF.beacon_program(key, n2)
+    s2 = AF.rotation_sign(sec, p1, p2)
+    r2 = json.loads(AF.beacon_record(key, 2, n2, frm=p1, signature=s2, time=300))
+
+    calls = [0]
+    orig_verify = AF.rotation_verify
+    def counted_verify(*args, **kwargs):
+        calls[0] += 1
+        return orig_verify(*args, **kwargs)
+
+    AF.rotation_verify = counted_verify
+    try:
+        bc = BeaconChain(None, key)
+        bc.load([r0, r1])
+        check("initial load verifies epoch 1 once", calls[0] == 1 and len(bc.epochs) == 2)
+
+        # Unchanged reload does zero signature verifications.
+        calls[0] = 0
+        bc.load([r0, r1])
+        check("unchanged reload skips re-verification", calls[0] == 0 and len(bc.epochs) == 2)
+
+        # Appending one rotation verifies only the new rotation.
+        calls[0] = 0
+        bc.load([r0, r1, r2])
+        check("incremental append verifies only the new epoch",
+              calls[0] == 1 and len(bc.epochs) == 3 and bc.current["epoch"] == 2)
+
+        # Mutating bc.current in-place cannot corrupt the immutable verified cache.
+        bc.current["program"] = b"\x00" * 32
+        calls[0] = 0
+        bc.load([r0, r1, r2])
+        check("reload restores clean verified epochs after caller mutates current",
+              calls[0] == 0 and bc.current["program"] == p2)
+
+        # Mutating an originally loaded dict in-place forces full re-verification.
+        orig_sig = r1["signature"]
+        r1["signature"] = "00" * 64
+        raised = False
+        try:
+            bc.load([r0, r1, r2])
+        except ValueError:
+            raised = True
+        finally:
+            r1["signature"] = orig_sig
+        check("in-place mutation of loaded dict triggers full re-verification and ValueError", raised)
+        check("failed load leaves prior verified epochs intact",
+              len(bc.epochs) == 3 and bc.current["epoch"] == 2)
+
+        # Appending a forged rotation is refused and leaves state intact.
+        bad = dict(r2)
+        bad["epoch"] = 3
+        bad["from"] = p2.hex()
+        bad["nonce"] = "a3" * 32
+        bad["program"] = AF.beacon_program(key, bytes.fromhex(bad["nonce"])).hex()
+        bad["signature"] = "ff" * 64
+        raised = False
+        try:
+            bc.load([r0, r1, r2, bad])
+        except ValueError:
+            raised = True
+        check("forged appended rotation is refused", raised and len(bc.epochs) == 3)
+    finally:
+        AF.rotation_verify = orig_verify
+
+
 def main():
     for fn in (test_vectors, test_terms, test_amount_strings,
                test_price_freshness_is_two_sided,
@@ -894,6 +976,7 @@ def main():
                test_amounts,
                test_attestation_log, test_adaptor, test_dlc,
                test_rate_limiter, test_at_risk_stamp_and_meta,
+               test_beacon_chain_incremental_load,
                test_node_batch, test_manage_token_shape):
         fn()
     print(f"\n{PASS} checks passed, {FAIL} failed")
