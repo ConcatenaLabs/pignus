@@ -589,7 +589,7 @@ def _fee_of(node, tx_hex):
     return next(iter(fees.items()))
 
 
-def prepare_explicit(node, wants, fee_asset, before_send=None):
+def prepare_explicit(node, wants, fee_asset, before_send=None, feerate=None):
     """Give the wallet EXPLICIT coins for `wants` ({asset: atoms}).
 
     A covenant reads the amounts it checks, so every input of a covenant
@@ -611,11 +611,16 @@ def prepare_explicit(node, wants, fee_asset, before_send=None):
 
     `fee_asset` is required. The preparing send pays a fee like any other
     transaction, and there is no default fee asset on this chain: picking one
-    here would spend an asset the caller never chose.
+    here would spend an asset the caller never chose. `feerate` is in reference
+    atoms per kvB (see `fees.wallet_fee_rate`).
     """
+    from . import fees as F
     if not fee_asset:
         raise ValueError("prepare_explicit needs the asset its own sends pay "
                          "their fee in; there is no default fee asset here")
+    if not wants:
+        return []
+    fee_rate = F.wallet_fee_rate(node, fee_asset, feerate)
     outs = []
     for asset, amount in wants.items():
         amount = max(int(amount), PREP_MIN)
@@ -623,10 +628,9 @@ def prepare_explicit(node, wants, fee_asset, before_send=None):
         info = node.getaddressinfo(addr)
         addr = info.get("unconfidential") or addr
         outs.append({addr: _units(amount), "asset": asset})
-    if not outs:
-        return []
     raw = node.createrawtransaction([], outs)
-    funded = node.fundrawtransaction(raw, {"fee_asset": fee_asset})
+    funded = node.fundrawtransaction(raw, {"fee_asset": fee_asset,
+                                           "fee_rate": fee_rate})
     fee = _fee_of(node, funded["hex"])
     if before_send is not None:
         before_send(fee[0], int(fee[1]), dict(wants))
