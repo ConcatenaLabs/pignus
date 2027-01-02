@@ -442,6 +442,53 @@ def reclaim_fee_cap(node):
 _relay_mod = None
 
 
+V2_FEE_SCRIPT = """
+import { readFileSync } from 'node:fs';
+import * as v2 from '../web/v2.js';
+const { table, cases } = JSON.parse(readFileSync(process.argv[1], 'utf8'));
+process.stdout.write(JSON.stringify(cases.map(([kind, rate]) => {
+  try { return v2.feeFor(kind, 'aa', { ...table, rates: { aa: rate } }); }
+  catch (e) { return 'ERR:' + e.message; }
+})));
+"""
+
+
+def v2_fees(node):
+    """The fee of a version 2 spend, priced by the page and by the CLI.
+
+    A v2 spend pays its fee in the asset it moves. `vault2.fee_for` prices it
+    with `fees.fee_atoms` and its own `VSIZE`; the page prices it with
+    `feeFor` from the table the book serves. Rounding per kvB and again per
+    spend, instead of once per spend, gives another number at some rates, so
+    the two are compared over every size of rate and not at a few round ones.
+    """
+    from pignus import fees, vault2                      # noqa: PLC0415
+    print("\nthe fee of a version 2 spend, in two languages")
+    random.seed(20260903 + 3)
+    rates = [1, 3, 99_999, 10 ** 5, 10 ** 8 - 1, 10 ** 8, 10 ** 8 + 1,
+             3 * 10 ** 8, 6 * 10 ** 10, 3 * 10 ** 11, 10 ** 15]
+    rates += [int(10 ** random.uniform(0, 15)) for _ in range(1000)]
+    cases = [(k, r) for k in ("take", "top_up", "repay") for r in rates]
+    f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump({"table": fees.empty_table(), "cases": cases}, f)
+    f.close()
+    try:
+        r = subprocess.run([node, "--input-type=module", "-e", V2_FEE_SCRIPT,
+                            "--", f.name], cwd=HERE, capture_output=True,
+                           text=True, timeout=60)
+    finally:
+        os.unlink(f.name)
+    if r.returncode != 0:
+        check("the page prices a version 2 fee at all", False,
+              r.stderr.strip()[:200])
+        return
+    want = [fees.fee_atoms(rate, vault2.VSIZE[kind]) for kind, rate in cases]
+    bad = [(c, w, g) for c, w, g in zip(cases, want, json.loads(r.stdout))
+           if w != g]
+    check(f"every version 2 fee agrees, across {len(cases)} cases",
+          not bad, f"{len(bad)} differ: {bad[:3]}")
+
+
 def _relay():
     """bin/pignusd itself, loaded as a module.
 
@@ -543,6 +590,7 @@ def main():
     addresses(node)
     timelocks(node)
     reclaim_fee_cap(node)
+    v2_fees(node)
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
 

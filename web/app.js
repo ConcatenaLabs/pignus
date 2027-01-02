@@ -3354,11 +3354,6 @@ async function renderV2() {
     b.onclick = () => v2Sign("top_up", () => loans.get(b.dataset.v2Topup));
 }
 
-// The atoms of the fee asset per 1,000 vB a version 2 spend proposes. The
-// wallet's engine measures the final transaction; the node's floor for that
-// asset decides whether it relays.
-const V2_FEE_RATE = 2000;
-
 /**
  * A take, a repayment or a top-up of version 2, signed by the wallet's
  * contract engine: this page composes the request, and the wallet adds its
@@ -3377,16 +3372,19 @@ async function v2Sign(kind, pick, medianTime) {
     const { genesis } = await state.wallet.request("getNetwork");
     if (!genesis) throw new Error("this wallet does not name its chain's genesis: update it, or use pignus-cli");
     const payout = state.payout || await payoutProgram(state.wallet);
+    // The fee is priced by v2.js in the asset the spend moves, at the rates
+    // the book publishes; an asset without one is refused there.
+    const price = { fees: state.fees, label: (a) => meta(a).ticker };
     let params;
     if (kind === "take") {
       if (!medianTime) throw new Error("the book cannot read the chain's median time, which a take's lock time must have passed");
-      params = v2.takeSpend(rec, { borrowerSpk: payout.spk, lockTime: medianTime - 1, ratePerKvb: V2_FEE_RATE, genesis });
+      params = v2.takeSpend(rec, { borrowerSpk: payout.spk, lockTime: medianTime - 1, ...price, genesis });
     } else {
       const amount = ($(`[data-v2-amount="${rec.loan_id}"]`)?.value || "").trim();
       if (!/^[0-9]+$/.test(amount)) throw new Error("give the amount in atoms");
       params = kind === "repay"
-        ? v2.repaySpend(rec, { amount, ratePerKvb: V2_FEE_RATE, genesis })
-        : v2.topUpSpend(rec, { add: amount, ratePerKvb: V2_FEE_RATE, genesis });
+        ? v2.repaySpend(rec, { amount, ...price, genesis })
+        : v2.topUpSpend(rec, { add: amount, ...price, genesis });
     }
     busy(true, "waiting for the wallet's approval…");
     const r = await state.wallet.request("signContractSpend", params);
