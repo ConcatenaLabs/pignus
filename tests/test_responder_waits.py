@@ -12,13 +12,16 @@ hours, so a wait must go when what it waited for has happened.
      wait stays and the secret is still owed: it never expires, because the
      collateral is in the vault and the secret is what releases it.
   2. `anchor:*` is the same wait before the loan starts, and starting ends it.
-  3. A step ends its own wait and no other: a refund recovered while the start
-     of the loan waits on `anchor:shallow` leaves that wait and its age alone.
+  3. A step ends its own wait and no other.
   4. A state file that already holds a finished wait is repaired when the
      responder starts, and no other wait is touched. A step counts as finished
      only on a well-formed record of it.
   5. A funding that never confirms is not paid, and its wait ends when the
      principal's refund height passes.
+  6. A refund that was sent and not recorded is recovered from the spend of the
+     principal, and only when that spend used the refund leaf. The borrower's
+     claim is not a refund: the loan goes on to start, and `anchor:shallow`
+     keeps its age. A spend through neither leaf is not recorded as either.
 
 Offline: both nodes and the book are stand-ins.
 """
@@ -33,27 +36,31 @@ import time
 
 import test_disburse_depth as D
 from test_disburse_depth import BC, R, check
+from pignus.compat import load_covenant
 
 TIP = 100_000
 DISBURSED, REPAID = "d0" * 32, "e1" * 32
 PRINCIPAL_CLAIM, CLAIM = "c0" * 32, "c1" * 32
+REFUND = "c2" * 32
 W = os.urandom(32)
 
 
 class Seq(D.Seq):
-    """A node without an index whose block `depth` deep holds the borrower's
-    claim of the principal and the lender's claim of the repayment."""
+    """A node without an index whose block `depth` deep holds the spend of the
+    principal (the borrower's claim, unless `principal` says otherwise) and the
+    lender's claim of the repayment."""
 
-    def __init__(self, t, depth=1, tip=TIP):
+    def __init__(self, t, depth=1, tip=TIP, principal=None):
         super().__init__()
         self.tip, self.at = tip, tip - depth + 1
-        self.txs = [self.spend(PRINCIPAL_CLAIM, DISBURSED, W),
-                    self.spend(CLAIM, REPAID, t)]
+        txid, witness = principal or (PRINCIPAL_CLAIM, [W.hex()])
+        self.txs = [self.spend(txid, DISBURSED, witness),
+                    self.spend(CLAIM, REPAID, [t.hex()])]
 
     @staticmethod
-    def spend(txid, of, secret):
+    def spend(txid, of, witness):
         return {"txid": txid, "vin": [{"txid": of, "vout": 0,
-                                       "txinwitness": [secret.hex()]}]}
+                                       "txinwitness": witness}]}
 
     def getblockcount(self):
         return self.tip
@@ -128,20 +135,25 @@ class Responder:
         with open(self.state) as f:
             return json.load(f)["t1"]
 
-    def respond(self, depth=1, tip=TIP, code=200, funding=50):
-        """One pass: (the record after it, the secrets it handed over)."""
-        secrets = []
+    def respond(self, depth=1, tip=TIP, code=200, funding=50, principal=None):
+        """One pass: (the record after it, the secrets it handed over). What it
+        said, and the refunds it reported, are kept in `said` and `refunds`."""
+        secrets, self.refunds = [], []
 
         def post(base, path, body):
+            if path == "/v1/btc/refunded":
+                self.refunds.append(body["refund_txid"])
             if body.get("secret_t"):
                 secrets.append(body["secret_t"])
                 return code, {} if code == 200 else {"error": "no"}
             return 200, {}
 
         with D.stubbed(self.cli, Btc(self.p.loan, funding),
-                       Seq(self.p.t, depth, tip), self.book) as paid:
+                       Seq(self.p.t, depth, tip, principal),
+                       self.book) as paid:
             self.cli.book_post = post
             rc, said = D.run(self.cli, "btc-respond", "--config", self.cfg)
+        self.said = said
         check("  (the pass ran clean)", rc == 0 and "pass failed" not in said
               and not paid, f"{rc} {paid} {said}")
         return self.read(), secrets
@@ -237,16 +249,112 @@ def scope_cases(cli, work):
           (rec["waiting"], rec["waiting_since"], rec["last_error"],
            rec["last_error_at"]) == ("margin", old, "x", old), str(rec))
 
-    # The same through a whole pass: a refund was in flight, and the spend of
-    # the principal it finds is the borrower's own claim, still shallow.
-    r = Responder(cli, work, disbursement_txid=DISBURSED, disbursement_vout=0,
-                  disbursed_reported=True, waiting="anchor:shallow",
-                  waiting_since=old, refunding={"txid": DISBURSED, "vout": 0})
-    rec, _ = r.respond(depth=5, tip=int(r.p.loan.d_refund) + 1)
-    check("a recovered refund leaves `anchor:shallow` and its age alone",
-          rec.get("principal_refunded") and not rec.get("refunding")
-          and rec.get("waiting") == "anchor:shallow"
-          and rec.get("waiting_since") == old, str(rec))
+
+def refund_cases(cli, work):
+    print("\n== a refund sent and not recorded: which leaf spent it ==")
+    old = int(time.time()) - 205 * 3600
+
+    def start():
+        """A responder that stopped between sending a refund and recording it,
+        and the witnesses the two leaves of its principal are spent with."""
+        r = Responder(cli, work, disbursement_txid=DISBURSED,
+                      disbursement_vout=0, disbursed_reported=True,
+                      waiting="anchor:shallow", waiting_since=old,
+                      refunding={"txid": DISBURSED, "vout": 0})
+        cov = load_covenant()
+        tap, leaves = r.p.loan.disbursement_tree()
+        claim = [i.hex() for i in
+                 cov.hashlock_witness(tap, leaves, "claim", W)]
+        refund = [bytes(leaves["refund"]).hex(),
+                  cov.control_block(tap, "refund").hex()]
+        return r, int(r.p.loan.d_refund) + 1, claim, refund
+
+    def waits(rec):
+        return (rec.get("waiting"), rec.get("waiting_since")) == (
+            "anchor:shallow", old)
+
+    r, tip, _claim, refund = start()
+    rec, _ = r.respond(tip=tip, principal=(REFUND, refund))
+    check("the lender's refund: recorded, and no longer in flight",
+          rec.get("principal_refunded") == REFUND
+          and rec.get("refunding") is None, str(rec))
+    check("  and reported to the book", set(r.refunds) == {REFUND}
+          and rec.get("refunded_reported") is True, f"{r.refunds} {rec}")
+    check("  it ends no wait but its own: `anchor:shallow` and its age stay",
+          waits(rec), str(rec))
+
+    r, tip, claim, refund = start()
+    rec, _ = r.respond(depth=5, tip=tip, principal=(PRINCIPAL_CLAIM, claim))
+    check("the borrower's claim: no refund is in flight, and none is recorded",
+          rec.get("refunding") is None and not rec.get("principal_refunded")
+          and "refunded_reported" not in rec, str(rec))
+    check("  none is reported, and the log says who took it", not r.refunds
+          and f"the borrower claimed the principal before the refund landed: "
+              f"{PRINCIPAL_CLAIM}" in r.said, f"{r.refunds} {r.said}")
+    check("  `anchor:shallow` and its age stay while the claim is shallow",
+          waits(rec) and not rec.get("upgrade_txid"), str(rec))
+    rec, _ = r.respond(depth=6, tip=tip, principal=(PRINCIPAL_CLAIM, claim))
+    check("  and once it is buried the loan starts",
+          rec.get("upgrade_txid") and not rec.get("waiting")
+          and not rec.get("principal_refunded") and not r.refunds, str(rec))
+
+    r, tip, claim, refund = start()
+    rec, _ = r.respond(tip=tip, principal=(REFUND, refund + ["50aa"]))
+    check("the lender's refund with a Taproot annex: recorded and reported",
+          rec.get("principal_refunded") == REFUND
+          and rec.get("refunding") is None and set(r.refunds) == {REFUND},
+          f"{r.refunds} {rec}")
+
+    r, tip, claim, refund = start()
+    rec, _ = r.respond(depth=5, tip=tip, principal=(PRINCIPAL_CLAIM, claim + ["50aa"]))
+    check("the borrower's claim with a Taproot annex: clears refunding, keeps anchor wait",
+          rec.get("refunding") is None and not rec.get("principal_refunded")
+          and not r.refunds and waits(rec), f"{r.refunds} {rec}")
+
+    _tap, other = r.p.loan.repayment_tree()
+    for what, witness in (
+            ("no witness", []),
+            ("one item", refund[:1]),
+            ("key-path with annex", [refund[0], "50aa"]),
+            ("the refund leaf of another output",
+             [bytes(other["refund"]).hex(), refund[1]]),
+            ("the refund leaf where no leaf goes",
+             [refund[0], "00", refund[1]]),
+            ("a leaf that is not hex", ["zz", refund[1]]),
+            ("a control block that is not hex", [refund[0], "zz"]),
+            ("a control block that is None", [refund[0], None]),
+            ("a control block that is empty", [refund[0], ""]),
+            ("a short control block", [refund[0], "00" * 32]),
+            ("a leaf with whitespace", [" " + refund[0], refund[1]]),
+            ("an empty dict", {}),
+            ("a dict keyed by -2", {-2: refund[0], -1: refund[1]}),
+            ("None instead of a list", None),
+            ("a string instead of a list", "not-a-list"),
+            ("a tuple instead of a list", (refund[0], refund[1]))):
+        r, tip, claim, refund = start()
+        rec, _ = r.respond(tip=tip, principal=(REFUND, witness))
+        check(f"{what}: no refund is recorded or reported",
+              not rec.get("principal_refunded") and not r.refunds
+              and "refunded_reported" not in rec, f"{r.refunds} {rec}")
+        check("  it stays in flight, and the log and the record say why",
+              rec.get("refunding") == {"txid": DISBURSED, "vout": 0}
+              and "through neither the claim nor the refund" in r.said
+              and REFUND in str(rec.get("last_error")) and waits(rec),
+              f"{r.said} {rec}")
+    # A repeated identical unrecognised witness does not log again or advance last_error_at.
+    first_said = r.said.count("through neither the claim nor the refund")
+    first_at = rec.get("last_error_at")
+    rec2, _ = r.respond(tip=tip, principal=(REFUND, (refund[0], refund[1])))
+    check("repeated unrecognised witness logs once and preserves last_error_at",
+          first_said == 1
+          and r.said.count("through neither the claim nor the refund") == 0
+          and rec2.get("last_error_at") == first_at,
+          f"{first_said}->{r.said.count('through neither the claim nor the refund')} "
+          f"{first_at}->{rec2.get('last_error_at')}")
+    rec, _ = r.respond(tip=tip, principal=(REFUND, refund))
+    check("and the next pass that can read the refund still recovers it",
+          rec.get("principal_refunded") == REFUND and not rec.get("last_error")
+          and set(r.refunds) == {REFUND}, f"{r.refunds} {rec}")
 
 
 def repair_cases(cli, work):
@@ -315,6 +423,7 @@ def main():
         publish_cases(cli, work)
         upgrade_cases(cli, work)
         scope_cases(cli, work)
+        refund_cases(cli, work)
         repair_cases(cli, work)
         funding_cases(cli, work)
     finally:

@@ -1355,7 +1355,9 @@ tests/test_offer_expiry.py         a cross-chain offer's own end
 tests/test_disburse_depth.py       how deep the collateral must be before a
                                    principal is paid, by loan size
 tests/test_responder_waits.py      a responder's waits end: when the step is
-                                   done, and when a funding never confirms
+                                   done, and when a funding never confirms;
+                                   and a refund is recovered only from a spend
+                                   through the refund leaf
 tests/test_arith_parity.py         the same arithmetic, addresses and refusals
                                    in both languages, over a sweep
 tests/test_v2.py                   version 2: the vendored templates and their
