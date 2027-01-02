@@ -1861,12 +1861,15 @@ DISBURSE_DEPTH_TIERS = (
 
 def disburse_depth_floor(btc_amount):
     """The fewest Bitcoin confirmations a loan of `btc_amount` satoshis of
-    collateral may be disbursed against. Never falls as the amount rises."""
-    amount = int(btc_amount)
-    if amount < 0:
-        raise ValueError(f"{amount} satoshis is not an amount of collateral")
+    collateral may be disbursed against. Never falls as the amount rises.
+
+    Only a whole number of satoshis above zero has a floor. Anything else
+    raises ValueError instead of being rounded into a shallower tier."""
+    if type(btc_amount) is not int or btc_amount <= 0:
+        raise ValueError(f"{btc_amount!r} is not an amount of collateral: it "
+                         f"must be a whole number of satoshis above zero")
     return max(depth for start, depth in DISBURSE_DEPTH_TIERS
-               if amount >= start)
+               if btc_amount >= start)
 
 
 class AnchorCheck(tuple):
@@ -2152,10 +2155,18 @@ def collateral_disbursable(btc_node, loan, funding_txid, funding_vout,
     a small number. Every path that pays a principal asks this one: the plain
     `collateral_committed` takes the caller's depth as given, which is right
     for reporting on a loan and wrong for paying into one.
+
+    `min_conf` is None or a whole number above zero. Anything else raises
+    ValueError before the node is asked.
     """
-    floor = disburse_depth_floor(loan.btc_amount)
+    depth = disburse_depth_floor(loan.btc_amount)
+    if min_conf is not None:
+        if type(min_conf) is not int or min_conf <= 0:
+            raise ValueError(f"min_conf is {min_conf!r}: it must be a whole "
+                             f"number of confirmations above zero")
+        depth = max(depth, min_conf)
     return collateral_committed(btc_node, loan, funding_txid, funding_vout,
-                                min_conf=max(floor, int(min_conf or 0)))
+                                min_conf=depth)
 
 
 def funding_confirmed(btc_node, loan, funding_txid, funding_vout,
