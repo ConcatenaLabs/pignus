@@ -4017,12 +4017,13 @@ def cmd_btc_responder_clear(args):
             "payment is on chain pays a second principal.")
     if args.found:
         txid, _, vout = str(args.found).rpartition(":")
-        state.set(args.take, disbursing=None, disbursement_txid=txid,
-                  disbursement_vout=int(vout), disbursed_reported=False)
+        state.set(args.take, disbursing=None, disbursing_outpoint=None,
+                  disbursement_txid=txid, disbursement_vout=int(vout),
+                  disbursed_reported=False)
         print(f"recorded the disbursement at {txid}:{vout}; the responder will "
               f"report it on its next pass", file=sys.stderr)
     else:
-        state.set(args.take, disbursing=None)
+        state.set(args.take, disbursing=None, disbursing_outpoint=None)
         print(f"cleared the in-flight flag for {args.take}; the responder will "
               f"consider paying it again", file=sys.stderr)
     print(json.dumps({"take_id": args.take, "state": path,
@@ -5006,7 +5007,7 @@ def cmd_btc_respond(args):
     from pignus import adaptor as A
     from pignus import btc_relay as R
     from pignus.btc_collateral import (                 # noqa: PLC0415
-        _preimage_from_witness, loan_to_dict)
+        NotBroadcast, loan_to_dict)
     from pignus.btc_collateral import (loan_from_dict, reclaim_tx,
                                        lender_release, timelocks_sane,
                                        check_upgrade_presig,
@@ -5684,10 +5685,10 @@ def cmd_btc_respond(args):
                 # two and concluding "never sent" is how a responder that was
                 # slow to restart pays a second principal into an address the
                 # borrower already holds the secret to.
+                paid_at = have.get("disbursing_outpoint")
                 try:
-                    found = _find_output(seq_node, have["disbursing"],
-                                         asset=loan.debt_asset,
-                                         amount=int(loan.principal) or int(loan.debt))
+                    found = _find_disbursement(seq_node, loan,
+                                               have["disbursing"], paid_at)
                 except ScanFailed as e:
                     # NOT "never sent". Coming back next pass costs a minute;
                     # reading it as "nothing is there" and clearing the flag
@@ -5699,28 +5700,16 @@ def cmd_btc_respond(args):
                 said = str(tk.get("principal_claim_txid") or "")
                 if not found and said:
                     # The borrower's signed report names the transaction that
-                    # CLAIMED it. Its input is the disbursement, so reading it
-                    # back names the outpoint that was paid.
-                    # The hint is the BORROWER's word, and a borrower who
-                    # claimed a principal that this key never recorded -- a
-                    # crash between the send and the write -- could name any
-                    # transaction of theirs and have the first spent input
-                    # recorded as the disbursement. Only an input whose
-                    # witness carries THIS loan's secret spent this loan's
-                    # disbursement; nothing else is believed.
-                    try:
-                        raw = seq_node.getrawtransaction(said, True)
-                        for vin in raw.get("vin", []):
-                            w = _preimage_from_witness(
-                                vin.get("txinwitness") or [],
-                                expect_hash=loan.h_w)
-                            if w is not None:
-                                found = (vin["txid"], int(vin["vout"]))
-                                break
-                    except Exception:                   # noqa: BLE001
-                        pass
+                    # CLAIMED it. The report is a hint and not a record, so
+                    # recovery binds it to the disbursement outpoint: the
+                    # input carrying this loan's secret must also spend the
+                    # output this key paid.
+                    found = _claimed_disbursement(seq_node, loan,
+                                                  have["disbursing"], paid_at,
+                                                  said)
                 if found:
                     state.set(tk["take_id"], disbursing=None,
+                              disbursing_outpoint=None,
                               disbursement_txid=found[0],
                               disbursement_vout=found[1])
                     code, _r = report(R.DISBURSED_TAG, tk["take_id"],
@@ -5733,7 +5722,8 @@ def cmd_btc_respond(args):
                 else:
                     print(f"take {tk['take_id']}: a disbursement was started "
                           "and cannot be found -- not unspent at "
-                          f"{have['disbursing']}, and no claim of it reported. "
+                          f"{have['disbursing']}, and no reported claim "
+                          "spends it. "
                           "It will NOT be sent again until somebody says so. "
                           "Check the wallet, then: `pignus-cli "
                           f"btc-responder-clear --take {tk['take_id']}`, which "
@@ -5836,13 +5826,21 @@ def cmd_btc_respond(args):
             # The offer id goes with it, so a lot this key has committed is
             # countable from the state alone even for a take reserved by an
             # older version that did not record it.
+            # `disbursing_outpoint` describes this attempt only, so an earlier
+            # one's is dropped here. It is filled in once the payment is
+            # signed and before it is broadcast, and is what recovery looks
+            # for. A record without it is from a version that did not write it.
             state.set(tk["take_id"],
                       disbursing=loan.disbursement_spk().hex(),
+                      disbursing_outpoint=None,
                       btc_offer_id=tk.get("btc_offer_id"))
             used[tk.get("btc_offer_id")] = used.get(tk.get("btc_offer_id"), 0) + 1
             try:
-                txid, vout = pay_disbursement(seq_node, loan,
-                                              fee_asset=args.fee_asset or None)
+                txid, vout = pay_disbursement(
+                    seq_node, loan, fee_asset=args.fee_asset or None,
+                    on_signed=lambda txid, vout, take_id=tk["take_id"]:
+                        state.set(take_id, disbursing_outpoint={
+                            "txid": txid, "vout": int(vout)}))
             except NotBroadcast as e:
                 # Nothing went out: the wallet is not loaded, could not fund
                 # it, or could not sign it. The flag is cleared and the
@@ -5850,6 +5848,7 @@ def cmd_btc_respond(args):
                 # is needed only if it keeps failing, which the status
                 # command's waiting clock will say.
                 state.set(tk["take_id"], disbursing=None,
+                          disbursing_outpoint=None,
                           waiting=f"wallet: {e}", last_error=str(e))
                 used[tk.get("btc_offer_id")] -= 1
                 print(f"disburse {tk['take_id']}: not sent -- {e}",
@@ -5866,9 +5865,9 @@ def cmd_btc_respond(args):
                       "checking whether the payment went out anyway",
                       file=sys.stderr)
                 try:
-                    found = _find_output(seq_node, loan.disbursement_spk().hex(),
-                                         asset=loan.debt_asset,
-                                         amount=int(loan.principal) or int(loan.debt))
+                    found = _find_disbursement(
+                        seq_node, loan, loan.disbursement_spk().hex(),
+                        state.get(tk["take_id"]).get("disbursing_outpoint"))
                 except ScanFailed as e:
                     print(f"take {tk['take_id']}: and the chain could not be "
                           f"checked either ({e}). The 'disbursing' flag stays; "
@@ -5876,6 +5875,7 @@ def cmd_btc_respond(args):
                     continue
                 if found:
                     state.set(tk["take_id"], disbursing=None,
+                              disbursing_outpoint=None,
                               disbursement_txid=found[0],
                               disbursement_vout=found[1])
                     report(R.DISBURSED_TAG, tk["take_id"], "/v1/btc/disbursed",
@@ -5883,8 +5883,8 @@ def cmd_btc_respond(args):
                     print(f"take {tk['take_id']}: it had gone out after all, at "
                           f"{found[0]}", file=sys.stderr)
                 continue
-            state.set(tk["take_id"], disbursing=None, disbursement_txid=txid,
-                      disbursement_vout=vout)
+            state.set(tk["take_id"], disbursing=None, disbursing_outpoint=None,
+                      disbursement_txid=txid, disbursement_vout=vout)
             code, _r = report(R.DISBURSED_TAG, tk["take_id"], "/v1/btc/disbursed",
                               txid=txid, vout=vout)
             state.set(tk["take_id"], disbursed_reported=(code == 200))
@@ -6430,6 +6430,78 @@ def _find_output(node, spk_hex, asset=None, amount=None, since_height=None,
     if best is None:
         return None
     return best["txid"], int(best["vout"])
+
+
+def _valid_outpoint(v):
+    """Whether `v` is an outpoint as this responder records one."""
+    return isinstance(v, dict) and _is_txid(v.get("txid")) \
+        and type(v.get("vout")) is int and v["vout"] >= 0
+
+
+def _find_disbursement(node, loan, spk_hex, paid_at):
+    """The unspent disbursement of a take whose payment was not recorded as
+    sent: (txid, vout), or None. Raises `ScanFailed` if the node cannot say.
+
+    `paid_at` is the outpoint recorded before the broadcast, and where there is
+    one nothing else is this disbursement. A take put in flight by a version
+    that did not record it has None, and is looked for by its address, asset
+    and amount. Only None means that: a record that is there and cannot be read
+    is a payment that cannot be looked up, not one to look for by address.
+    """
+    if paid_at is None:
+        return _find_output(node, spk_hex, asset=loan.debt_asset,
+                            amount=int(loan.principal) or int(loan.debt))
+    if not _valid_outpoint(paid_at):
+        raise ScanFailed("the disbursing_outpoint recorded for it is not a "
+                         f"valid outpoint: {paid_at!r}")
+    txid, vout = paid_at["txid"], paid_at["vout"]
+    try:
+        # With the mempool for a payment not mined yet, and without it for one
+        # whose claim is not mined yet.
+        unspent = any(node.gettxout(txid, vout, mempool) is not None
+                      for mempool in (True, False))
+    except Exception as e:                              # noqa: BLE001
+        raise ScanFailed(f"the node would not look up {txid}:{vout}: "
+                         f"{e}") from None
+    return (txid, vout) if unspent else None
+
+
+def _claimed_disbursement(node, loan, spk_hex, paid_at, claim_txid):
+    """The disbursement outpoint that `claim_txid` claimed, or None.
+
+    The input carrying this loan's secret must spend the disbursement itself:
+    the outpoint recorded in `paid_at`, or, for a take in flight since before
+    that was recorded, an output paying the principal to the disbursement
+    address. What cannot be read back is not accepted, and neither is anything
+    when `paid_at` is there and is not a valid outpoint.
+    """
+    from pignus.btc_collateral import _preimage_from_witness
+    if paid_at is not None and not _valid_outpoint(paid_at):
+        return None
+    try:
+        vins = node.getrawtransaction(claim_txid, True).get("vin", [])
+    except Exception:                                   # noqa: BLE001
+        return None
+    for vin in vins:
+        try:
+            if _preimage_from_witness(vin.get("txinwitness") or [],
+                                      expect_hash=loan.h_w) is None:
+                continue
+            spent = (vin["txid"], int(vin["vout"]))
+            if paid_at is not None:
+                if spent == (paid_at["txid"], paid_at["vout"]):
+                    return spent
+                continue
+            for out in node.getrawtransaction(spent[0], True)["vout"]:
+                if int(out["n"]) == spent[1] \
+                        and out["scriptPubKey"]["hex"] == spk_hex \
+                        and out.get("asset") == loan.debt_asset \
+                        and _atoms(out.get("value", 0)) == (
+                            int(loan.principal) or int(loan.debt)):
+                    return spent
+        except Exception:                               # noqa: BLE001
+            continue
+    return None
 
 
 def _claim_undone(seq_node, loan, have):

@@ -22,6 +22,13 @@ hours, so a wait must go when what it waited for has happened.
      principal, and only when that spend used the refund leaf. The borrower's
      claim is not a refund: the loan goes on to start, and `anchor:shallow`
      keeps its age. A spend through neither leaf is not recorded as either.
+  7. A principal that was sent and not recorded is recovered only at its own
+     outpoint, which is on disk before the broadcast. A reported claim counts
+     when the input carrying the loan's secret spends that outpoint. A take in
+     flight from before the outpoint was recorded is matched on the output
+     itself: its address, asset and amount. A recorded outpoint that is not a
+     valid one leaves its take in flight and the rest of the pass running, and
+     the record goes when the attempt it describes is over.
 
 Offline: both nodes and the book are stand-ins.
 """
@@ -33,6 +40,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 
 import test_disburse_depth as D
 from test_disburse_depth import BC, R, check
@@ -135,21 +143,26 @@ class Responder:
         with open(self.state) as f:
             return json.load(f)["t1"]
 
-    def respond(self, depth=1, tip=TIP, code=200, funding=50, principal=None):
+    def respond(self, depth=1, tip=TIP, code=200, funding=50, principal=None,
+                seq=None):
         """One pass: (the record after it, the secrets it handed over). What it
-        said, and the refunds it reported, are kept in `said` and `refunds`."""
-        secrets, self.refunds = [], []
+        said, and the refunds and disbursements it reported, are kept in
+        `said`, `refunds` and `disbursed`."""
+        secrets, self.refunds, self.disbursed = [], [], []
 
         def post(base, path, body):
             if path == "/v1/btc/refunded":
                 self.refunds.append(body["refund_txid"])
+            if path == "/v1/btc/disbursed":
+                self.disbursed.append((body["disbursement_txid"],
+                                       body["disbursement_vout"]))
             if body.get("secret_t"):
                 secrets.append(body["secret_t"])
                 return code, {} if code == 200 else {"error": "no"}
             return 200, {}
 
         with D.stubbed(self.cli, Btc(self.p.loan, funding),
-                       Seq(self.p.t, depth, tip, principal),
+                       seq or Seq(self.p.t, depth, tip, principal),
                        self.book) as paid:
             self.cli.book_post = post
             rc, said = D.run(self.cli, "btc-respond", "--config", self.cfg)
@@ -416,6 +429,334 @@ def funding_cases(cli, work):
                                       int(time.time()), over, lambda: True))
 
 
+class Ledger(Seq):
+    """A node that knows the transactions and the coins it is given: `known`
+    by txid, `coins` by outpoint, and `unspents` for a scan by address. A
+    payment sent to it is kept, and the answer is lost."""
+
+    def __init__(self, t, known=(), coins=(), unspents=()):
+        super().__init__(t)
+        self.known = {tx["txid"]: tx for tx in known}
+        self.coins, self.unspents = set(coins), list(unspents)
+        self.on_send = None
+
+    def getrawtransaction(self, txid, verbose=False):
+        if txid not in self.known:
+            raise RuntimeError("no such transaction")
+        return self.known[txid]
+
+    def gettxout(self, txid, vout, mempool=True):
+        return {"confirmations": 0} if (txid, vout) in self.coins else None
+
+    def scantxoutset(self, action, descs):
+        return {"success": True, "height": self.tip, "unspents": self.unspents}
+
+    def signrawtransactionwithwallet(self, raw):
+        return {"hex": raw, "complete": True}
+
+    def decoderawtransaction(self, raw):
+        BC._seq_tf()
+        from test_framework.messages import tx_from_hex
+        tx = tx_from_hex(raw)
+        return {"txid": tx.rehash(), "vout": [
+            {"n": n, "scriptPubKey": {"hex": o.scriptPubKey.hex()}}
+            for n, o in enumerate(tx.vout)]}
+
+    def sendrawtransaction(self, raw):
+        self.on_send(self.decoderawtransaction(raw))
+        raise TimeoutError("the answer was lost")
+
+
+def recovery_cases(cli, work):
+    print("\n== a principal sent and not recorded: which output was paid ==")
+    OTHER = "d7" * 32
+
+    def start(legacy=False, vout=0):
+        r = Responder(cli, work)
+        spk = r.p.loan.disbursement_spk().hex()
+        rec = dict(r.read(), disbursing=spk)
+        if not legacy:
+            rec["disbursing_outpoint"] = {"txid": DISBURSED, "vout": vout}
+        r.write(rec)
+        return r, spk
+
+    def claim(r, *inputs):
+        """The reported claim: [(txid, vout, witness), ...]."""
+        r.book["takes"]["takes"][0]["principal_claim_txid"] = PRINCIPAL_CLAIM
+        return {"txid": PRINCIPAL_CLAIM, "vin": [
+            {"txid": t, "vout": v, "txinwitness": w} for t, v, w in inputs]}
+
+    def paying(r, txid, spk, **kw):
+        return {"txid": txid, "vout": [dict(
+            {"n": 0, "scriptPubKey": {"hex": spk}, "asset": r.p.loan.debt_asset,
+             "value": r.p.loan.principal / 1e8}, **kw)]}
+
+    def recovered(r, rec, txid=DISBURSED, vout=0):
+        return (rec.get("disbursement_txid"), rec.get("disbursement_vout")) \
+            == (txid, vout) and not rec.get("disbursing") \
+            and rec.get("disbursing_outpoint") is None \
+            and rec.get("disbursed_reported") is True \
+            and set(r.disbursed) == {(txid, vout)}
+
+    def untouched(r, rec, before):
+        return rec == before and not r.disbursed \
+            and "will NOT be sent again" in r.said
+
+    secret = [W.hex()]
+    r, spk = start()
+    tx = claim(r, (DISBURSED, 0, secret))
+    rec, _ = r.respond(seq=Ledger(r.p.t, [tx]))
+    check("a claim spending the recorded outpoint with the loan's secret: "
+          "recorded and reported", recovered(r, rec), f"{rec} {r.said}")
+
+    r, spk = start()
+    tx = claim(r, (OTHER, 0, secret), (DISBURSED, 0, secret))
+    rec, _ = r.respond(seq=Ledger(r.p.t, [tx]))
+    check("  whichever input it is", recovered(r, rec), f"{rec} {r.said}")
+
+    for what, inputs in (
+            ("the secret on another transaction's output",
+             [(OTHER, 0, secret)]),
+            ("the secret on another output of the same transaction",
+             [(DISBURSED, 1, secret)]),
+            ("the outpoint spent without the secret", [(DISBURSED, 0, [])]),
+            ("the outpoint on one input and the secret on another",
+             [(DISBURSED, 0, []), (OTHER, 0, secret)])):
+        r, spk = start()
+        before = r.read()
+        # The other output pays the same address, asset and amount: with an
+        # outpoint on record, only that outpoint counts.
+        node = Ledger(r.p.t, [claim(r, *inputs), paying(r, OTHER, spk)])
+        rec, _ = r.respond(seq=node)
+        check(f"{what}: not recorded or reported, and still in flight",
+              untouched(r, rec, before), f"{rec} {r.disbursed} {r.said}")
+
+    r, spk = start(vout=2)
+    rec, _ = r.respond(seq=Ledger(r.p.t, coins=[(DISBURSED, 2)]))
+    check("the recorded outpoint unspent: recovered with no claim reported",
+          recovered(r, rec, vout=2), f"{rec} {r.said}")
+
+    def unspent(r, txid):
+        return {"txid": txid, "vout": 0, "height": TIP,
+                "asset": r.p.loan.debt_asset,
+                "amount": r.p.loan.principal / 1e8}
+
+    r, spk = start()
+    before = r.read()
+    rec, _ = r.respond(seq=Ledger(r.p.t, unspents=[unspent(r, OTHER)]))
+    check("another coin at the same address is not the recorded outpoint",
+          untouched(r, rec, before), f"{rec} {r.said}")
+
+    r, spk = start()
+    before, node = r.read(), Ledger(r.p.t)
+    node.gettxout = lambda *a: (_ for _ in ()).throw(TimeoutError("busy"))
+    rec, _ = r.respond(seq=node)
+    check("a node that cannot look the outpoint up: left alone",
+          rec == before and not r.disbursed
+          and "cannot check whether the disbursement went out" in r.said,
+          f"{rec} {r.said}")
+
+    for seen, what in ((True, "in the mempool only: a payment not mined yet"),
+                       (False, "in the chain only: its claim not mined yet")):
+        r, spk = start()
+        node = Ledger(r.p.t)
+        node.gettxout = lambda txid, vout, mempool=True: \
+            {"confirmations": 0} if mempool is seen \
+            and (txid, vout) == (DISBURSED, 0) else None
+        rec, _ = r.respond(seq=node)
+        check(f"the recorded outpoint unspent {what}", recovered(r, rec),
+              f"{rec} {r.said}")
+
+    print("\n== a recorded outpoint that is not a valid one ==")
+    for bad in ({}, {"txid": "bad", "vout": 0}, {"txid": "zz" * 32, "vout": 0},
+                {"txid": 7, "vout": 0}, {"vout": 0}, {"txid": DISBURSED},
+                {"txid": DISBURSED, "vout": True},
+                {"txid": DISBURSED, "vout": False},
+                {"txid": DISBURSED, "vout": -1},
+                {"txid": DISBURSED, "vout": "0"},
+                {"txid": DISBURSED, "vout": 0.0},
+                [], "", 0, False, f"{DISBURSED}:0"):
+        r, spk = start()
+        before = dict(r.read(), disbursing_outpoint=bad)
+        later = dict(r.read(), disbursing_outpoint={"txid": OTHER, "vout": 3})
+        with open(r.state, "w") as f:
+            json.dump({"t1": before, "t2": later}, f)
+        # All that would recover it by address, or from the claim, is there.
+        tx = claim(r, (DISBURSED, 0, secret))
+        takes = r.book["takes"]["takes"]
+        takes.append(dict(takes[0], take_id="t2"))
+        node = Ledger(r.p.t, [tx, paying(r, DISBURSED, spk)],
+                      coins=[(DISBURSED, 0), (DISBURSED, 1), (OTHER, 3)],
+                      unspents=[unspent(r, DISBURSED)])
+        rec, _ = r.respond(seq=node)
+        with open(r.state) as f:
+            after = json.load(f)["t2"]
+        check(f"{bad!r}: still in flight, and the log says why",
+              rec == before and "take t1: cannot check whether the "
+              "disbursement went out" in r.said
+              and "not a valid outpoint" in r.said, f"{rec} {r.said}")
+        check("  and a later take in the same pass is recovered",
+              (after.get("disbursement_txid"), after.get("disbursement_vout"))
+              == (OTHER, 3) and set(r.disbursed) == {(OTHER, 3)},
+              f"{after} {r.disbursed} {r.said}")
+        check("  nor does a reported claim stand in for it",
+              cli._claimed_disbursement(node, r.p.loan, spk, bad,
+                                        PRINCIPAL_CLAIM) is None)
+
+    print("\n== the same, in flight from before the outpoint was recorded ==")
+    r, spk = start(legacy=True)
+    rec, _ = r.respond(seq=Ledger(r.p.t, unspents=[unspent(r, DISBURSED)]))
+    check("found unspent at its address", recovered(r, rec), f"{rec} {r.said}")
+    r, spk = start(legacy=True)
+    node = Ledger(r.p.t, [claim(r, (DISBURSED, 0, secret)),
+                          paying(r, DISBURSED, spk)])
+    rec, _ = r.respond(seq=node)
+    check("claimed: the spent output paid the principal to its address",
+          recovered(r, rec), f"{rec} {r.said}")
+    for what, kw in (
+            ("another address", {"scriptPubKey": {"hex": "0014" + "ee" * 20}}),
+            ("another asset", {"asset": "33" * 32}),
+            ("an asset of None", {"asset": None}),
+            ("no asset named", {"asset": ...}),
+            ("another amount", {"value": 1.0}),
+            ("another index", {"n": 1}),
+            ("an output that cannot be read back", None)):
+        r, spk = start(legacy=True)
+        before = r.read()
+        known = [claim(r, (DISBURSED, 0, secret))]
+        if kw is not None:
+            tx = paying(r, DISBURSED, spk, **kw)
+            if kw.get("asset") is ...:
+                del tx["vout"][0]["asset"]
+            known.append(tx)
+        rec, _ = r.respond(seq=Ledger(r.p.t, known))
+        check(f"{what}: not recorded or reported, and still in flight",
+              untouched(r, rec, before), f"{rec} {r.disbursed} {r.said}")
+
+    print("\n== the outpoint is on disk before the broadcast ==")
+    real = BC.pay_disbursement
+
+    def send(r, node, pay=real):
+        """A pass that really builds the payment, from one stand-in coin."""
+        loan, saved = r.p.loan, BC._seq_explicit_many
+        coin = types.SimpleNamespace(txid="a7" * 32, vout=0,
+                                     asset=loan.debt_asset,
+                                     amount=loan.principal + 5_000)
+        with D.stubbed(cli, Btc(loan, 50), node, r.book):
+            BC._seq_explicit_many = lambda n, need: [coin]
+            BC.pay_disbursement = lambda n, ln, fee_asset=None, **kw: pay(
+                n, ln, change_spk=bytes.fromhex("0014" + "ab" * 20), fee=1_000,
+                fee_asset=loan.debt_asset, **kw)
+            try:
+                rc, said = D.run(cli, "btc-respond", "--config", r.cfg)
+            finally:
+                BC._seq_explicit_many = saved
+        check("  (the pass ran clean)", rc == 0 and "pass failed" not in said,
+              f"{rc} {said}")
+        return r.read()
+
+    for reached in (False, True):
+        r = Responder(cli, work)
+        # Left over from an attempt an operator cleared.
+        r.write(dict(r.read(), disbursing=None,
+                     disbursing_outpoint={"txid": OTHER, "vout": 9}))
+        node, sent = Ledger(r.p.t), []
+
+        def on_send(tx):
+            sent.append((tx["txid"], r.read()))
+            if reached:
+                node.coins.add((tx["txid"], 0))
+        node.on_send = on_send
+        rec = send(r, node)
+        txid, then = sent[0] if sent else (None, {})
+        check("when the payment is sent, the record already names it",
+              len(sent) == 1 and then.get("disbursing")
+              and then.get("disbursing_outpoint") == {"txid": txid, "vout": 0},
+              f"{sent}")
+        if reached:
+            check("  it reached the mempool: recovered in the same pass",
+                  rec.get("disbursement_txid") == txid
+                  and not rec.get("disbursing")
+                  and rec.get("disbursing_outpoint") is None, str(rec))
+            continue
+        check("  it is nowhere to be seen: still in flight",
+              rec.get("disbursing") and not rec.get("disbursement_txid"),
+              str(rec))
+        rec, _ = r.respond(seq=Ledger(r.p.t, [claim(r, (txid, 0, secret))]))
+        check("  and a later pass recovers it from the claim that spends it",
+              recovered(r, rec, txid), f"{rec} {r.said}")
+
+    r = Responder(cli, work)
+    node, sent = Ledger(r.p.t), []
+    node.on_send = sent.append
+    node.decoderawtransaction = lambda raw: {}
+    rec = send(r, node)
+    check("a payment whose outpoint cannot be recorded is not sent",
+          not sent and not rec.get("disbursing")
+          and str(rec.get("waiting")).startswith("wallet: "), str(rec))
+
+    r = Responder(cli, work)
+    loan, saved = r.p.loan, BC._seq_explicit_many
+    node, sent, asked = Ledger(r.p.t), [], []
+    node.sendrawtransaction = sent.append
+
+    def unwritable(txid, vout):
+        asked.append((txid, vout))
+        raise OSError("disk full")
+    BC._seq_explicit_many = lambda n, need: [types.SimpleNamespace(
+        txid="a7" * 32, vout=0, asset=loan.debt_asset,
+        amount=loan.principal + 5_000)]
+    try:
+        real(node, loan, change_spk=bytes.fromhex("0014" + "ab" * 20),
+             fee=1_000, fee_asset=loan.debt_asset, on_signed=unwritable)
+        raised = None
+    except Exception as e:                              # noqa: BLE001
+        raised = e
+    finally:
+        BC._seq_explicit_many = saved
+    check("on_signed raising is NotBroadcast, and nothing is broadcast",
+          type(raised) is BC.NotBroadcast and "disk full" in str(raised)
+          and len(asked) == 1 and not sent, f"{raised!r} {asked} {sent}")
+
+    print("\n== the recorded outpoint goes when its attempt is over ==")
+    r = Responder(cli, work)
+    node, during = Ledger(r.p.t), []
+
+    def answered(raw):
+        during.append(r.read().get("disbursing_outpoint"))
+        return node.decoderawtransaction(raw)["txid"]
+    node.sendrawtransaction = answered
+    rec = send(r, node)
+    check("sent and answered: recorded as paid, and cleared",
+          during and during[0]
+          and rec.get("disbursement_txid") == during[0]["txid"]
+          and not rec.get("disbursing")
+          and rec.get("disbursing_outpoint") is None, f"{during} {rec}")
+
+    def not_sent(n, ln, on_signed=None, **kw):
+        on_signed(DISBURSED, 0)
+        during.append(r.read().get("disbursing_outpoint"))
+        raise BC.NotBroadcast("the wallet went away")
+    r, during = Responder(cli, work), []
+    rec = send(r, Ledger(r.p.t), not_sent)
+    check("not broadcast after it was recorded: cleared",
+          during == [{"txid": DISBURSED, "vout": 0}]
+          and "the wallet went away" in str(rec.get("waiting"))
+          and not rec.get("disbursing")
+          and rec.get("disbursing_outpoint") is None, f"{during} {rec}")
+    for what, found in (("cleared by an operator", ()),
+                        ("recorded by an operator",
+                         ("--found", f"{OTHER}:1"))):
+        r, spk = start()
+        rc, said = D.run(cli, "btc-responder-clear", "--state", r.state,
+                         "--take", "t1", "--force", *found)
+        rec = r.read()
+        check(f"{what}: cleared", rc == 0 and not rec.get("disbursing")
+              and rec.get("disbursing_outpoint") is None
+              and rec.get("disbursement_txid") == (OTHER if found else None),
+              f"{rc} {said} {rec}")
+
+
 def main():
     cli = D.load_cli()
     work = tempfile.mkdtemp(prefix="pignus-waits-")
@@ -426,6 +767,7 @@ def main():
         refund_cases(cli, work)
         repair_cases(cli, work)
         funding_cases(cli, work)
+        recovery_cases(cli, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"\n{D.PASS} checks passed, {D.FAIL} failed")
