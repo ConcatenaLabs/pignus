@@ -4052,16 +4052,29 @@ def _btc_vault_exit(loan, witness):
 def _disbursement_exit(loan, witness):
     """Which leaf of a loan's principal output a spend used: claim or refund.
 
-    The same reading as `_btc_vault_exit`: the leaf script is second from last
-    in a taproot script spend, and the output commits to it, so the branch is
-    whatever that script is. Returns None for a witness that names neither
-    leaf of THIS loan's output, which says nothing about who was paid.
+    Strips an optional trailing BIP 341 Taproot annex (0x50 prefix when at least
+    two stack items remain), validates the control-block length, and compares
+    the second-from-last item (the leaf script) against THIS loan's claim and
+    refund leaves. Returns None for any key-path, malformed, non-list, or
+    unrecognised witness.
     """
-    _tap, leaves = loan.disbursement_tree()
-    try:
-        used = bytes.fromhex(witness[-2])
-    except (IndexError, TypeError, ValueError):
+    if not isinstance(witness, list):
         return None
+    stack = []
+    for item in witness:
+        if not isinstance(item, str) or len(item) % 2 != 0 \
+                or not all(c in _HEX for c in item):
+            return None
+        stack.append(bytes.fromhex(item))
+    if len(stack) >= 2 and stack[-1][:1] == b"\x50":
+        stack.pop()
+    if len(stack) < 2:
+        return None
+    ctrl = stack[-1]
+    if len(ctrl) < 33 or (len(ctrl) - 33) % 32 != 0:
+        return None
+    used = stack[-2]
+    _tap, leaves = loan.disbursement_tree()
     for name, script in leaves.items():
         if bytes(script) == used:
             return name

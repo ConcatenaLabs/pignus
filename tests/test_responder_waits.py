@@ -298,15 +298,39 @@ def refund_cases(cli, work):
           rec.get("upgrade_txid") and not rec.get("waiting")
           and not rec.get("principal_refunded") and not r.refunds, str(rec))
 
+    r, tip, claim, refund = start()
+    rec, _ = r.respond(tip=tip, principal=(REFUND, refund + ["50aa"]))
+    check("the lender's refund with a Taproot annex: recorded and reported",
+          rec.get("principal_refunded") == REFUND
+          and rec.get("refunding") is None and set(r.refunds) == {REFUND},
+          f"{r.refunds} {rec}")
+
+    r, tip, claim, refund = start()
+    rec, _ = r.respond(depth=5, tip=tip, principal=(PRINCIPAL_CLAIM, claim + ["50aa"]))
+    check("the borrower's claim with a Taproot annex: clears refunding, keeps anchor wait",
+          rec.get("refunding") is None and not rec.get("principal_refunded")
+          and not r.refunds and waits(rec), f"{r.refunds} {rec}")
+
     _tap, other = r.p.loan.repayment_tree()
     for what, witness in (
             ("no witness", []),
             ("one item", refund[:1]),
+            ("key-path with annex", [refund[0], "50aa"]),
             ("the refund leaf of another output",
              [bytes(other["refund"]).hex(), refund[1]]),
             ("the refund leaf where no leaf goes",
              [refund[0], "00", refund[1]]),
-            ("a leaf that is not hex", ["zz", refund[1]])):
+            ("a leaf that is not hex", ["zz", refund[1]]),
+            ("a control block that is not hex", [refund[0], "zz"]),
+            ("a control block that is None", [refund[0], None]),
+            ("a control block that is empty", [refund[0], ""]),
+            ("a short control block", [refund[0], "00" * 32]),
+            ("a leaf with whitespace", [" " + refund[0], refund[1]]),
+            ("an empty dict", {}),
+            ("a dict keyed by -2", {-2: refund[0], -1: refund[1]}),
+            ("None instead of a list", None),
+            ("a string instead of a list", "not-a-list"),
+            ("a tuple instead of a list", (refund[0], refund[1]))):
         r, tip, claim, refund = start()
         rec, _ = r.respond(tip=tip, principal=(REFUND, witness))
         check(f"{what}: no refund is recorded or reported",
@@ -317,6 +341,16 @@ def refund_cases(cli, work):
               and "through neither the claim nor the refund" in r.said
               and REFUND in str(rec.get("last_error")) and waits(rec),
               f"{r.said} {rec}")
+    # A repeated identical unrecognised witness does not log again or advance last_error_at.
+    first_said = r.said.count("through neither the claim nor the refund")
+    first_at = rec.get("last_error_at")
+    rec2, _ = r.respond(tip=tip, principal=(REFUND, (refund[0], refund[1])))
+    check("repeated unrecognised witness logs once and preserves last_error_at",
+          first_said == 1
+          and r.said.count("through neither the claim nor the refund") == 0
+          and rec2.get("last_error_at") == first_at,
+          f"{first_said}->{r.said.count('through neither the claim nor the refund')} "
+          f"{first_at}->{rec2.get('last_error_at')}")
     rec, _ = r.respond(tip=tip, principal=(REFUND, refund))
     check("and the next pass that can read the refund still recovers it",
           rec.get("principal_refunded") == REFUND and not rec.get("last_error")
