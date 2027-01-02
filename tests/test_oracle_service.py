@@ -250,62 +250,65 @@ def test_frozen_feed():
     print("\na feed that has stopped moving is not signed")
     # Its own feed and its own directory: main() has torn its own down by now.
     work = tempfile.mkdtemp(prefix="pignus-oracle-flat-")
-    fport = free_port()
-    feed = ThreadingHTTPServer(("127.0.0.1", fport), Feed)
-    threading.Thread(target=feed.serve_forever, daemon=True).start()
-    feed_url = f"http://127.0.0.1:{fport}"
-    port = free_port()
-    base = f"http://127.0.0.1:{port}"
-    cfg = {"keyfile": os.path.join(work, "flat.key"),
-           "logfile": os.path.join(work, "flat.log"),
-           "listen": f"127.0.0.1:{port}", "interval": 1, "price_scale": 100_000,
-           "markets": ["GOLD/USDX"], "precisions": {"GOLD": 8, "USDX": 2},
-           "flat_rounds": 3,
-           "source": {"type": "http_bulk", "url": feed_url + "/prices",
-                      "timeout": 5, "max_age": 300}}
-    path = os.path.join(work, "flat.json")
-    with open(path, "w") as f:
-        json.dump(cfg, f)
-    log = open(os.path.join(work, "flat.oracle.log"), "w")
-    proc = subprocess.Popen(
-        [sys.executable, os.path.join(REPO, "bin", "pignus-oracle"),
-         "--config", path], stdout=log, stderr=subprocess.STDOUT)
     try:
-        first = None
-        for _ in range(80):
-            try:
-                st, body = get(base + "/healthz", want_status=None)
-                if body.get("ok"):
-                    first = body
-                    break
-            except Exception:
-                pass
-            time.sleep(0.25)
-        check("the first rounds sign: three identical prices are not yet a "
-              "frozen feed", first is not None)
-        frozen = None
-        for _ in range(60):
-            time.sleep(0.5)
-            try:
-                st, body = get(base + "/healthz", want_status=None)
-            except Exception:
-                continue
-            if not body.get("ok") and "stopped moving" in json.dumps(body):
-                frozen = (st, body)
-                break
-        check("after flat_rounds identical rounds the feed is called frozen and "
-              "signing stops", frozen is not None, json.dumps(body)[:200])
-        check("...and /healthz says so with a 503, so a check that reads only "
-              "the status sees it", frozen is not None and frozen[0] == 503,
-              str(frozen and frozen[0]))
-    finally:
-        proc.terminate()
+        fport = free_port()
+        feed = ThreadingHTTPServer(("127.0.0.1", fport), Feed)
+        threading.Thread(target=feed.serve_forever, daemon=True).start()
+        feed_url = f"http://127.0.0.1:{fport}"
+        port = free_port()
+        base = f"http://127.0.0.1:{port}"
+        cfg = {"keyfile": os.path.join(work, "flat.key"),
+               "logfile": os.path.join(work, "flat.log"),
+               "listen": f"127.0.0.1:{port}", "interval": 1, "price_scale": 100_000,
+               "markets": ["GOLD/USDX"], "precisions": {"GOLD": 8, "USDX": 2},
+               "flat_rounds": 3,
+               "source": {"type": "http_bulk", "url": feed_url + "/prices",
+                          "timeout": 5, "max_age": 300}}
+        path = os.path.join(work, "flat.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        log = open(os.path.join(work, "flat.oracle.log"), "w")
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(REPO, "bin", "pignus-oracle"),
+             "--config", path], stdout=log, stderr=subprocess.STDOUT)
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        log.close()
-        feed.shutdown()
+            first = None
+            for _ in range(80):
+                try:
+                    st, body = get(base + "/healthz", want_status=None)
+                    if body.get("ok"):
+                        first = body
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+            check("the first rounds sign: three identical prices are not yet a "
+                  "frozen feed", first is not None)
+            frozen = None
+            for _ in range(60):
+                time.sleep(0.5)
+                try:
+                    st, body = get(base + "/healthz", want_status=None)
+                except Exception:
+                    continue
+                if not body.get("ok") and "stopped moving" in json.dumps(body):
+                    frozen = (st, body)
+                    break
+            check("after flat_rounds identical rounds the feed is called frozen and "
+                  "signing stops", frozen is not None, json.dumps(body)[:200])
+            check("...and /healthz says so with a 503, so a check that reads only "
+                  "the status sees it", frozen is not None and frozen[0] == 503,
+                  str(frozen and frozen[0]))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log.close()
+            feed.shutdown()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def test_documented_configs_start():
@@ -370,54 +373,57 @@ def test_documented_configs_start():
     # held until it has stayed there for jump_rounds rounds.
     import tempfile                                       # noqa: PLC0415
     d = tempfile.mkdtemp()
-    jcfg = {"keyfile": os.path.join(d, "k"), "logfile": os.path.join(d, "l"),
-            "markets": ["GOLD/USDX"], "precisions": {"GOLD": 8, "USDX": 8},
-            "source": {"type": "static", "prices": {"GOLD": 3000, "USDX": 1}},
-            "jump_rounds": 2}
-    jo = om.Oracle(jcfg, create_key=True)
-    jo.tick()
-    first = jo.latest["GOLD/USDX"].price
-    jo.source.prices["GOLD"] = 30000.0
-    jo.tick()
-    check("a tenfold price is not signed on the round it appears",
-          "GOLD/USDX" in jo.errors and jo.latest["GOLD/USDX"].price == first,
-          str(jo.errors))
-    # A real feed ticks: the second round after the jump comes back a few
-    # atoms off, and the guard counts it as the price STAYING jumped.
-    jo.source.prices["GOLD"] = 30000.5
-    jo.tick()
-    check("...but is once it has held for jump_rounds rounds, ticking or not",
-          "GOLD/USDX" not in jo.errors
-          and abs(jo.latest["GOLD/USDX"].price - first * 10) <= first * 10 * 0.01,
-          str(jo.errors))
-    jo.source.prices["GOLD"] = 30000.0 * 1.2
-    jo.tick()
-    check("a move within max_jump is signed at once",
-          "GOLD/USDX" not in jo.errors and jo.latest["GOLD/USDX"].price == first * 12)
-    # Observation time: a feed that stops answering leaves the last
-    # attestation standing rather than re-signing it with a fresh stamp.
-    class Held(om.O.StaticPriceSource):
-        seen = 1000.0
-        def observed_at(self):
-            return self.seen
-    hcfg = dict(jcfg, keyfile=os.path.join(d, "k2"), logfile=os.path.join(d, "l2"))
-    ho = om.Oracle(hcfg, create_key=True)
-    ho.source = Held({"GOLD": 3000, "USDX": 1})
-    ho.tick(); n1 = len(ho.log.all("GOLD/USDX")) if hasattr(ho.log, "all") else None
-    ts1 = ho.latest["GOLD/USDX"].timestamp
-    ho.tick()
-    check("an attestation is stamped with the observation, not the signing",
-          ts1 == 1000 and ho.latest["GOLD/USDX"].timestamp == 1000)
-    check("and nothing new observed signs nothing new",
-          "GOLD/USDX" not in ho.errors and ho.latest["GOLD/USDX"].timestamp == 1000)
-    ho.source.seen = 2000.0
-    ho.tick()
-    check("a new observation is a new attestation", ho.latest["GOLD/USDX"].timestamp == 2000)
-    # ...and a feed that is answering, unchanged, is not a feed that stopped:
-    # health judges by when the market was last SEEN, not last signed.
-    _ok, hz = om.Handler._health(None, ho)
-    check("a market seen this round with nothing new to sign is not stale",
-          "GOLD/USDX" not in hz["stale"], str(hz))
+    try:
+        jcfg = {"keyfile": os.path.join(d, "k"), "logfile": os.path.join(d, "l"),
+                "markets": ["GOLD/USDX"], "precisions": {"GOLD": 8, "USDX": 8},
+                "source": {"type": "static", "prices": {"GOLD": 3000, "USDX": 1}},
+                "jump_rounds": 2}
+        jo = om.Oracle(jcfg, create_key=True)
+        jo.tick()
+        first = jo.latest["GOLD/USDX"].price
+        jo.source.prices["GOLD"] = 30000.0
+        jo.tick()
+        check("a tenfold price is not signed on the round it appears",
+              "GOLD/USDX" in jo.errors and jo.latest["GOLD/USDX"].price == first,
+              str(jo.errors))
+        # A real feed ticks: the second round after the jump comes back a few
+        # atoms off, and the guard counts it as the price STAYING jumped.
+        jo.source.prices["GOLD"] = 30000.5
+        jo.tick()
+        check("...but is once it has held for jump_rounds rounds, ticking or not",
+              "GOLD/USDX" not in jo.errors
+              and abs(jo.latest["GOLD/USDX"].price - first * 10) <= first * 10 * 0.01,
+              str(jo.errors))
+        jo.source.prices["GOLD"] = 30000.0 * 1.2
+        jo.tick()
+        check("a move within max_jump is signed at once",
+              "GOLD/USDX" not in jo.errors and jo.latest["GOLD/USDX"].price == first * 12)
+        # Observation time: a feed that stops answering leaves the last
+        # attestation standing rather than re-signing it with a fresh stamp.
+        class Held(om.O.StaticPriceSource):
+            seen = 1000.0
+            def observed_at(self):
+                return self.seen
+        hcfg = dict(jcfg, keyfile=os.path.join(d, "k2"), logfile=os.path.join(d, "l2"))
+        ho = om.Oracle(hcfg, create_key=True)
+        ho.source = Held({"GOLD": 3000, "USDX": 1})
+        ho.tick(); n1 = len(ho.log.all("GOLD/USDX")) if hasattr(ho.log, "all") else None
+        ts1 = ho.latest["GOLD/USDX"].timestamp
+        ho.tick()
+        check("an attestation is stamped with the observation, not the signing",
+              ts1 == 1000 and ho.latest["GOLD/USDX"].timestamp == 1000)
+        check("and nothing new observed signs nothing new",
+              "GOLD/USDX" not in ho.errors and ho.latest["GOLD/USDX"].timestamp == 1000)
+        ho.source.seen = 2000.0
+        ho.tick()
+        check("a new observation is a new attestation", ho.latest["GOLD/USDX"].timestamp == 2000)
+        # ...and a feed that is answering, unchanged, is not a feed that stopped:
+        # health judges by when the market was last SEEN, not last signed.
+        _ok, hz = om.Handler._health(None, ho)
+        check("a market seen this round with nothing new to sign is not stale",
+              "GOLD/USDX" not in hz["stale"], str(hz))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
     check("every documented source key is one its source understands",
           all(accepted(json.loads(open(p2).read()).get("source", {}))
               for p2 in glob.glob(os.path.join(ROOT, "deploy", "oracle*.json"))))
@@ -437,8 +443,8 @@ def test_documented_configs_start():
               json.dumps(cfg.get("source", {}))[:160])
 
 
-def main():
-    work = tempfile.mkdtemp(prefix="pignus-oracle-")
+def service_checks(work):
+    """The running service, in `work`. Returns 1 if it never came up."""
     fport, oport = free_port(), free_port()
     feed = ThreadingHTTPServer(("127.0.0.1", fport), Feed)
     threading.Thread(target=feed.serve_forever, daemon=True).start()
@@ -802,15 +808,6 @@ def main():
         if log is not None:
             log.close()
         feed.shutdown()
-        shutil.rmtree(work, ignore_errors=True)
-
-    test_log_rotation()
-    test_a_seizure_is_findable_however_old()
-    test_documented_configs_start()
-    test_seize_refuses_repaid_loan()
-    test_frozen_feed()
-    print(f"\n{PASS} checks passed, {FAIL} failed")
-    return 1 if FAIL else 0
 
 
 def test_seize_refuses_repaid_loan():
@@ -818,13 +815,20 @@ def test_seize_refuses_repaid_loan():
     repaid on Sequentia -- whether the repayment sits unspent in the mempool or
     UTXO set, or has already been claimed by the lender revealing the payment
     preimage while the borrower waits for Bitcoin anchor confirmations."""
+    work = tempfile.mkdtemp(prefix="pignus-oracle-repay-")
+    try:
+        seize_repaid_loan_checks(work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def seize_repaid_loan_checks(work):
     import hashlib
     from pignus import adaptor as A
     from pignus import btc_collateral as BC
     from pignus import btc_relay as R
 
     print("\na seizure is refused once Sequentia shows the loan is repaid or claimed")
-    work = tempfile.mkdtemp(prefix="pignus-oracle-repay-")
     fport, oport, bport, sport = free_port(), free_port(), free_port(), free_port()
     feed = ThreadingHTTPServer(("127.0.0.1", fport), Feed)
     threading.Thread(target=feed.serve_forever, daemon=True).start()
@@ -1344,7 +1348,31 @@ def test_seize_refuses_repaid_loan():
         blog.close()
         feed.shutdown()
         seq_srv.shutdown()
-        shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    # Every temp directory made here lands in this one, so anything left in it
+    # at the end is a leak, and another run on the same machine is not.
+    root = tempfile.mkdtemp(prefix="pignus-oracle-")
+    tempfile.tempdir = root
+    try:
+        work = tempfile.mkdtemp(prefix="pignus-oracle-")
+        try:
+            if service_checks(work):
+                return 1
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        test_log_rotation()
+        test_a_seizure_is_findable_however_old()
+        test_documented_configs_start()
+        test_seize_refuses_repaid_loan()
+        test_frozen_feed()
+        left = os.listdir(root)
+        check("no test left a temp directory behind", not left, str(left))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print(f"\n{PASS} checks passed, {FAIL} failed")
+    return 1 if FAIL else 0
 
 
 if __name__ == "__main__":
