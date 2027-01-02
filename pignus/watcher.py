@@ -137,7 +137,7 @@ class Offer:
     expiry: int
     value: int = 0
     confirmations: int = 0
-    status: str = "open"    # open | taken | withdrawn | gone | ghost
+    status: str = "open"    # open | delisted | taken | withdrawn | gone | ghost
     leaves: dict = field(default_factory=dict)   # {"take": hex, "refund": hex}
     spk: str = ""
     last_seen_height: int = 0
@@ -145,6 +145,17 @@ class Offer:
     # Where the coin rested before each move, so a reorg that removes the block
     # a take was in can put the offer back where it was.
     history: list = field(default_factory=list)
+    # Its publisher took it off the board. Kept apart from `status`, which a
+    # take or a reorg overwrites: undoing either must not relist the offer.
+    delisted: bool = False
+
+    def __post_init__(self):
+        self.delisted = self.delisted or self.status == "delisted"
+
+    @property
+    def shelf(self):
+        """The status of this offer while its coin is there to be spent."""
+        return "delisted" if self.delisted else "open"
 
 
 class VaultWatcher:
@@ -227,7 +238,8 @@ class VaultWatcher:
         return v
 
     def track_offer(self, offer_id, terms, txid, vout, principal, collateral,
-                    expiry, confirmations=0, status="open", value=0):
+                    expiry, confirmations=0, status="open", value=0,
+                    delisted=False):
         """Watch a funded offer's coin. `confirmations` and `status` are what a
         caller persisted, for the same reason as `track`: an offer re-tracked at
         zero confirmations looks like one that never buried, and a take that
@@ -237,7 +249,7 @@ class VaultWatcher:
                   principal=int(principal), collateral=int(collateral),
                   expiry=int(expiry), value=int(value or 0),
                   confirmations=int(confirmations or 0),
-                  status=str(status or "open"))
+                  status=str(status or "open"), delisted=bool(delisted))
         o.spk = offer_address(terms, principal, collateral, expiry).hex()
         o.leaves = offer_leaves(terms, principal, collateral, expiry)
         self.offers[offer_id] = o
@@ -275,7 +287,7 @@ class VaultWatcher:
             if o.status == "gone":
                 # "gone" is an admission that the watcher could not see what
                 # happened to the coin. Curing that is what this is for.
-                o.status = "open"
+                o.status = o.shelf
 
     # ------------------------------------------------------------------ poll
 
@@ -406,6 +418,11 @@ class VaultWatcher:
         o = self.offers.get(offer_id) if offer_id else None
         if o is not None:
             self._refresh_offer(o, tip)
+            if self.scanned_height is None:
+                # The first poll starts its forward scan at the tip it reads,
+                # so only the walk back can see a block mined between this
+                # call and that one. It has to start from the top again.
+                o.scanned_back_to = 0
         self._block_cache, self._mempool_txs = {}, None
         return changed
 
@@ -598,8 +615,8 @@ class VaultWatcher:
                 self._by_offer.pop((o.txid, o.vout), None)
                 o.txid, o.vout = prev["txid"], prev["vout"]
                 o.value, o.confirmations = prev["value"], 0
-                o.status = prev["status"]
-                o.scanned_back_to = 0
+                o.status = o.shelf
+                o.last_seen_height = o.scanned_back_to = 0
                 self._by_offer[(o.txid, o.vout)] = o.offer_id
                 moved = True
             if moved:
@@ -661,13 +678,15 @@ class VaultWatcher:
 
     def _offer_spent(self, o, tx, k, witness, height):
         """An offer's coin moved. Name the spend, and follow the remainder."""
+        o.delisted = o.delisted or o.status == "delisted"
         if o.status == "ghost" and height > 0:
             # A block spends the coin, so the funding is in the chain after
             # all: mined again and taken between two polls, or written off in
             # error. The book hears that first, then what the spend was.
-            o.status = "open"
+            o.status = o.shelf
+            o.confirmations = o.last_seen_height = o.scanned_back_to = 0
             self.events.append({
-                "offer_id": o.offer_id, "kind": "open", "txid": "",
+                "offer_id": o.offer_id, "kind": o.status, "txid": "",
                 "height": 0, "input_index": -1,
                 "outpoint": f"{o.txid}:{o.vout}",
                 "funded_value": str(o.value),
@@ -687,6 +706,9 @@ class VaultWatcher:
                           # MINED was never looked for, and the offer was
                           # called a ghost with its real remainder on chain.
                           "confirmations": o.confirmations,
+                          # ...and the tip that count was read at, without
+                          # which it does not say where the funding was.
+                          "last_seen_height": o.last_seen_height,
                           # WHICH transaction moved it. A move read out of the
                           # mempool is provisional, and undoing it later means
                           # being able to ask whether that transaction is still
@@ -707,6 +729,8 @@ class VaultWatcher:
                 o.txid, o.vout = tx["txid"], 2 * k + 1
                 o.value = _atoms(rem["value"])
                 o.confirmations = 0
+                # The remainder is as old as the take that made it.
+                o.last_seen_height = height
                 # Nothing has been walked for the remainder yet. Its spend is
                 # in a LATER block than the take, which is exactly the range a
                 # height carried over from the old coin would skip.
@@ -750,18 +774,43 @@ class VaultWatcher:
         self._by_offer.pop((o.txid, o.vout), None)
         o.txid, o.vout = last["txid"], int(last["vout"])
         o.value = int(last.get("value") or 0)
-        o.status = last.get("status") or "open"
+        o.status = o.shelf
         o.confirmations = int(last.get("confirmations") or 0)
+        o.last_seen_height = int(last.get("last_seen_height") or 0)
         o.scanned_back_to = 0
         self._by_offer[(o.txid, o.vout)] = o.offer_id
         self.events.append({
-            "offer_id": o.offer_id, "kind": "open", "txid": "", "height": 0,
+            "offer_id": o.offer_id, "kind": o.status, "txid": "", "height": 0,
             "input_index": -1, "outpoint": f"{o.txid}:{o.vout}",
             "funded_value": str(o.value),
             "note": "the take that moved this offer never confirmed"})
         return True
 
+    def _stamp_confirmed_move(self, o):
+        """Give a move read out of the mempool its height, once the node shows
+        the remainder it made in a block.
+
+        Left at height 0 it reads as provisional for ever, and a later spend of
+        the remainder would undo a take the chain has confirmed. The tip is
+        asked for now, because `gettxout` may have counted a block newer than
+        the one this poll began at. A block arriving since then makes the
+        height one too high, which is the safe side: a reorg that undoes a move
+        too many finds it again, and one that undoes too few does not.
+        """
+        last = o.history[-1] if o.history else None
+        if (o.confirmations < 1 or last is None or last["height"] != 0
+                or last.get("by") != o.txid):
+            return
+        try:
+            now = int(self.node.getblockcount())
+        except RpcFailure:
+            self._unanswered += 1
+            return                      # still height 0; asked again next poll
+        self._unanswered = 0
+        last["height"] = max(1, now - o.confirmations + 1)
+
     def _refresh_offer(self, o, tip):
+        o.delisted = o.delisted or o.status == "delisted"
         if o.status not in ("open", "ghost", "delisted"):
             # A take with no remainder, or a refund, seen only in the mempool
             # sets a terminal status straight from a height-0 history entry --
@@ -782,12 +831,13 @@ class VaultWatcher:
             o.confirmations = int(got.get("confirmations", 0) or 0)
             o.last_seen_height = tip
             o.scanned_back_to = 0
+            self._stamp_confirmed_move(o)
             if o.status == "ghost":
                 # The funding came back. A book that left this a ghost would be
                 # hiding a coin anyone can take.
-                o.status = "open"
+                o.status = o.shelf
                 self.events.append({
-                    "offer_id": o.offer_id, "kind": "open", "txid": "",
+                    "offer_id": o.offer_id, "kind": o.status, "txid": "",
                     "height": 0, "input_index": -1,
                     "outpoint": f"{o.txid}:{o.vout}",
                     "funded_value": str(o.value),
@@ -814,6 +864,7 @@ class VaultWatcher:
                 o.confirmations = int(got.get("confirmations", 0) or 0)
                 o.last_seen_height = tip
                 o.scanned_back_to = 0
+                self._stamp_confirmed_move(o)
                 return
         # Spent, and the forward scan did not see it: look for the spender in
         # the mempool, then a bounded way back, before giving up on it. An offer
@@ -821,6 +872,10 @@ class VaultWatcher:
         # before this watcher counts `min_depth` blocks on it. Nothing can spend
         # a coin below the block that made it, though, so that walk stops just
         # under where the funding was last seen and costs a block or two.
+        if tip < o.last_seen_height:
+            # The chain is shorter than it was then, so that height bounds
+            # nothing any more, and will not when the chain grows past it.
+            o.last_seen_height = o.scanned_back_to = 0
         unburied = bool(o.last_seen_height) and o.confirmations < self.min_depth
         since = o.last_seen_height - o.confirmations - 1 if unburied else 0
         found = self._spender(o, tip, since)
@@ -838,19 +893,25 @@ class VaultWatcher:
         # take may be in a block nobody has read, and calling that a ghost
         # delists a lender's principal over a take. Coming back next poll costs
         # nothing.
-        if self.scanned_height is not None:
-            try:
-                now = int(self.node.getblockcount())
-            except RpcFailure:
-                return
-            if int(self.scanned_height) < max(tip, now):
-                return
+        if self.scanned_height is not None and int(self.scanned_height) < tip:
+            return
+        try:
+            now = int(self.node.getblockcount())
+        except RpcFailure:
+            self._unanswered += 1
+            return
+        self._unanswered = 0
+        if now > tip:
+            return
         # No coin and no spender anywhere we can reach. If the offer never
         # buried, a Bitcoin-driven reorg undid its funding -- the same first
         # principle the vault side calls GHOST, and a ghost can come back. If it
         # HAD buried, it was taken or withdrawn out of the walk's reach.
         reorg = o.confirmations < self.min_depth
         o.status = "ghost" if reorg else "gone"
+        if reorg:
+            # If the funding comes back it is in another block.
+            o.confirmations = o.last_seen_height = o.scanned_back_to = 0
         self.events.append({
             "offer_id": o.offer_id, "kind": o.status,
             "txid": "", "height": 0, "input_index": -1,

@@ -625,6 +625,101 @@ def watcher_cases(t):
         check("and the next poll reads it as taken",
               book.get_v2("offers", oid3)["status"] == "taken",
               json.dumps(book.get_v2("offers", oid3))[:300])
+
+        # A rollback of several steps that cannot be finished, because a block
+        # arrives or the node stops answering part way, changes nothing.
+        offer4 = V2.V2Offer(t.with_borrower(), 2_000_000, 2_100_000, 1_000_000, 1_795_000_003)
+        ospk4 = offer4.script_pubkey()
+        vspk4 = V2.vault_spk(offer4.terms.with_borrower(hash_hex=bh), offer4.debt, tlock)
+        off_tx4 = {"txid": "6a" * 32, "locktime": 0, "vin": [{"txid": "69" * 32, "vout": 0}],
+                   "vout": [vout(0, ospk4, t.debt_asset, 6_000_000)]}
+
+        def take4(txid, prev, n, left):
+            return {"txid": txid, "locktime": tlock,
+                    "vin": [{"txid": prev, "vout": n, "txinwitness": [twit, "00", "00", "00"]}],
+                    "vout": [vout(0, vspk4, t.collateral_asset, 1_000_000), vout(1, ospk4, t.debt_asset, left)]}
+        takes4 = [take4("6b" * 32, off_tx4["txid"], 0, 4_000_000), take4("6c" * 32, "6b" * 32, 1, 2_000_000)]
+        fb = node.mine([off_tx4])
+        oid4 = book.put_offer_v2(offer4, V2.Coin(off_tx4["txid"], 0, 6_000_000, t.debt_asset, ospk4),
+                                 {"in": "block", "height": fb["height"], "blockhash": fb["hash"]})["offer_id"]
+        for x in takes4:
+            node.mempool[x["txid"]] = x
+        w.poll()
+        was = json.dumps(book.get_v2("offers", oid4), sort_keys=True)
+        check("two takes of one offer are followed in the mempool",
+              book.get_v2("offers", oid4)["taken"] == 2, was[:300])
+
+        def interrupted(rec, reconcile, at_call, then):
+            """Reconcile one record with the `at_call`th question about the
+            tip (after the one that starts the poll) answered by `then`."""
+            w.events = []
+            ch = W2.Chain(node)
+            calls = []
+
+            def count():
+                calls.append(1)
+                if len(calls) == at_call:
+                    then()
+                return read_tip()
+            node.getblockcount = count
+            try:
+                return reconcile(ch, rec), len(calls)
+            finally:
+                node.getblockcount = read_tip
+
+        def silent():
+            raise RuntimeError("timeout")
+        for x in takes4:
+            node.mempool.pop(x["txid"])
+        for why, then in (("the node does not answer", silent), ("a block arrives", lambda: node.mine(takes4))):
+            for at_call in (1, 2):
+                if why == "a block arrives" and at_call == 1:
+                    continue                        # mined once, at the second step
+                rec4 = book.get_v2("offers", oid4)
+                got, asked = interrupted(rec4, w.reconcile_offer, at_call, then)
+                check(f"an offer's rollback is put back when {why} at step {at_call}",
+                      got == [] and asked == at_call and w.events == []
+                      and json.dumps(rec4, sort_keys=True) == was, json.dumps(rec4)[:300])
+        w.poll()
+        got_off4 = book.get_v2("offers", oid4)
+        check("and the next poll finds both takes in their block",
+              got_off4["taken"] == 2 and got_off4["status"] == "open" and got_off4["coin"]["confirmed"] is True
+              and not any(e[0] == "undone" and e[1] == oid4 for e in w.events), json.dumps(got_off4)[:300])
+
+        # The same for a loan: opened, topped up and repaid in part, all of it
+        # in the mempool, and then all of it mined after the tip was read.
+        op5 = {"txid": "7a" * 32, "locktime": last, "vin": [{"txid": "79" * 32, "vout": 0}],
+               "vout": [vout(0, V2.vault_spk(t, debt, last), t.collateral_asset, 1_000_000)]}
+        top5 = {"txid": "7b" * 32, "locktime": 0, "vin": [{"txid": op5["txid"], "vout": 0, "txinwitness": ["00"] * 4}],
+                "vout": [vout(0, op5["vout"][0]["scriptPubKey"]["hex"], t.collateral_asset, 1_200_000)]}
+        rep5 = {"txid": "7c" * 32, "locktime": 0, "vin": [{"txid": top5["txid"], "vout": 0, "txinwitness": ["00"] * 4}],
+                "vout": [vout(0, V2.vault_spk(t, debt - 400, last), t.collateral_asset, 1_200_000),
+                         vout(1, t.lender_spk, t.debt_asset, 400)]}
+        node.mempool[op5["txid"]] = op5
+        lid5 = book.open_v2_loan({
+            "terms": t.with_borrower("", t.borrower_hash), "borrower_hash": t.borrower_hash,
+            "txid": op5["txid"], "vout": 0, "amount": 1_000_000, "asset": t.collateral_asset,
+            "spk": op5["vout"][0]["scriptPubKey"]["hex"], "debt": debt, "last_time": last,
+            "where": {"in": "mempool", "height": None, "blockhash": None}}, t.borrower_spk)["loan_id"]
+        node.mempool[top5["txid"]] = top5
+        w.poll()
+        was5 = json.dumps(book.get_v2("loans", lid5), sort_keys=True)
+        check("a loan opened and topped up in the mempool is followed",
+              [s["event"] for s in book.get_v2("loans", lid5)["line"]] == ["open", "top_up"], was5[:300])
+        held = [node.mempool.pop(x["txid"]) for x in (op5, top5)]
+        for why, at_call, then in (("the node does not answer", 2, silent),
+                                   ("a block arrives", 2, lambda: node.mine(held + [rep5]))):
+            rec5 = book.get_v2("loans", lid5)
+            got, asked = interrupted(rec5, w.reconcile_loan, at_call, then)
+            check(f"a loan's rollback is put back when {why}, not read as a ghost",
+                  got is False and asked == at_call and w.events == []
+                  and json.dumps(rec5, sort_keys=True) == was5, json.dumps(rec5)[:300])
+        w.poll()
+        got5 = book.get_v2("loans", lid5)
+        check("and the next poll follows it to the coin it has now",
+              got5["state"] == "LIVE" and got5["debt"] == debt - 400
+              and [s["event"] for s in got5["line"]] == ["open", "top_up", "repay"]
+              and not any(e[0] == "undone" and e[1] == lid5 for e in w.events), json.dumps(got5)[:300])
     finally:
         import shutil
         shutil.rmtree(d, ignore_errors=True)

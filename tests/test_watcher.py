@@ -584,19 +584,34 @@ def test_unburied_remainder_taken_in_a_block():
     print("a remainder is searched for above the take that made it")
     # The walk for the first coin stops AT its take. The remainder's spend is
     # above that height, so a walk resumed from there would never read it.
-    n = StubNode()
-    n.mine(1, txs=[_take_tx("take1", "fund", 0, remainder=True)])
-    n.mine(1)
-    n.mine(1, txs=[_take_tx("take2", "take1", 1)])
-    w, o = _unburied_offer(n)
-    del n.utxos[("fund", 0)]
-    o.last_seen_height = o.confirmations = 0            # as after a restart
-    for _ in range(5):
+    for restarted in (False, True):
+        n = StubNode()
+        w, o = _unburied_offer(n)
+        h = n.mine(1, txs=[_take_tx("take1", "fund", 0, remainder=True)])
+        n.mine(1)
+        n.mine(1, txs=[_take_tx("take2", "take1", 1)])
+        del n.utxos[("fund", 0)]
+        if restarted:
+            old = o
+            w = VaultWatcher(n, min_depth=2, rescan_depth=500)
+            o = Offer(offer_id="off", terms=OfferTerms(), txid="fund", vout=0,
+                      principal=1, collateral=1, expiry=10, confirmations=1)
+            o.leaves, o.spk = old.leaves, old.spk
+            w.offers["off"] = o
+            w._by_offer[("fund", 0)] = "off"
+        else:
+            _scan_passed_by(w, n)
         w.poll()
-    check("both takes are found and the offer is taken",
-          o.status == "taken"
-          and [(e["kind"], e["txid"]) for e in w.drain_events()]
-          == [("taken", "take1"), ("taken", "take2")], o.status)
+        how = "after a restart" if restarted else "after a gap in the scan"
+        check(f"the remainder is dated by the take that made it, {how}",
+              (o.txid, o.confirmations, o.last_seen_height, o.scanned_back_to)
+              == ("take1", 0, h, 0),
+              f"{o.txid} {o.confirmations} {o.last_seen_height}")
+        w.poll()
+        check("both takes are found and the offer is taken",
+              o.status == "taken"
+              and [(e["kind"], e["txid"]) for e in w.drain_events()]
+              == [("taken", "take1"), ("taken", "take2")], o.status)
 
 
 def test_evicted_unburied_offer_is_a_cheap_ghost():
@@ -648,6 +663,34 @@ def test_rescan_from():
     check("and rescanning from the gap names it exactly",
           v.state is State.LIQUIDATED, v.state.value)
     check("at the height it happened", v.spent_height == h, str(v.spent_height))
+
+
+def test_rescan_from_repairs_a_ghost():
+    print("rescan_from repairs an offer already written off as a ghost")
+    for delisted in (False, True):
+        n = StubNode()
+        h = n.mine(1, txs=[_take_tx("take", "fund", 0)])
+        n.mine(30)
+        w = VaultWatcher(n, min_depth=2, rescan_depth=50)
+        o = Offer(offer_id="off", terms=OfferTerms(), txid="fund", vout=0,
+                  principal=1, collateral=1, expiry=10, confirmations=1,
+                  status="ghost", delisted=delisted)
+        o.leaves = {"take": "aa", "refund": "bb"}
+        o.spk = "cc"
+        w.offers["off"] = o
+        w._by_offer[("fund", 0)] = "off"
+        w.poll()
+        check("a ghost is not searched for", o.status == "ghost", o.status)
+        w.rescan_from(h)
+        for _ in range(10):
+            w.poll()
+        check("rescanning from the gap finds its take", o.status == "taken",
+              o.status)
+        check("and the book hears what it was before it was taken",
+              [(e["kind"], e["height"]) for e in w.drain_events()]
+              == [("delisted" if delisted else "open", 0), ("taken", h)])
+        check("with nothing stale kept from before it was a ghost",
+              o.history[-1]["confirmations"] == 0, str(o.history))
 
 
 # --------------------------------------------------------------- explain_exit
@@ -919,7 +962,8 @@ def main():
                test_unburied_offer_taken_in_a_block,
                test_unburied_remainder_taken_in_a_block,
                test_evicted_unburied_offer_is_a_cheap_ghost,
-               test_rescan_from, test_explain):
+               test_rescan_from, test_rescan_from_repairs_a_ghost,
+               test_explain):
         fn()
         print()
     print(f"{PASS} checks passed, {FAIL} failed")

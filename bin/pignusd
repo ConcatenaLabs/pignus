@@ -1372,8 +1372,17 @@ class Service:
             # Ghosts too: a funding undone by a Bitcoin reorg can come back,
             # and only a watched offer can be seen to come back. Everything
             # else -- taken, withdrawn, gone -- is finished.
-            if off.get("status", "open") not in ("open", "ghost", "delisted"):
+            status = off.get("status", "open")
+            if status not in ("open", "ghost", "delisted"):
                 continue
+            o = w.offers.get(off["offer_id"])
+            if o is not None and status != "ghost":
+                # Whether an offer is listed is the publisher's choice, made
+                # here and not on the chain. The watcher has to know it, or it
+                # relists the offer when a take of it is undone.
+                o.delisted = status == "delisted"
+                if o.status in ("open", "delisted"):
+                    o.status = status
             if off.get("kind") != "funded" or off["offer_id"] in w.offers:
                 continue
             try:
@@ -1385,7 +1394,8 @@ class Service:
                               int(off["expiry_locktime"]),
                               confirmations=off.get("confirmations") or 0,
                               status=off.get("status") or "open",
-                              value=int(off.get("funded_value") or 0))
+                              value=int(off.get("funded_value") or 0),
+                              delisted=bool(off.get("delisted")))
             except Exception as e:              # noqa: BLE001
                 print(f"offer {off.get('offer_id','?')[:12]}: cannot track, "
                       f"skipping: {e}", file=sys.stderr)
@@ -1497,7 +1507,7 @@ class Service:
         rec = self.book.offers.get(o.offer_id)
         if rec is None:
             return
-        if o.status == "open":
+        if o.status in ("open", "delisted"):
             # The outpoint too: a partial take moves the coin to the remainder,
             # and a book left pointing at the spent one advertises an offer
             # nobody can take.
@@ -1569,10 +1579,18 @@ class Service:
         elif kind == "withdrawn":
             self.book.update_offer(off["offer_id"], status="withdrawn",
                                    spent_by=ev["txid"])
-        else:   # "gone" or "ghost"
+        else:   # "gone" or "ghost", or back to "open" or "delisted"
+            listing = off.get("status", "open")
+            if kind in ("open", "delisted") and listing in ("open", "delisted"):
+                # The coin is there either way, and the publisher may have
+                # listed or delisted it since the watcher last looked.
+                kind = listing
+            more = {}
+            if kind == "ghost" and listing == "delisted":
+                more["delisted"] = True     # outlives a restart while a ghost
             self.book.update_offer(off["offer_id"], status=kind,
                                    spent_by=ev.get("txid", ""),
-                                   note=ev.get("note", ""))
+                                   note=ev.get("note", ""), **more)
 
     def prune_book(self):
         """Drop the records that have been finished for long enough.
