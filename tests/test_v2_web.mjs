@@ -152,13 +152,31 @@ for (const [what, table] of [
   ["null", at({ [A]: null })], ["not a number", at({ [A]: "cheap" })], ["NaN", at({ [A]: NaN })],
   ["fractional", at({ [A]: 0.5 })], ["infinite", at({ [A]: Infinity })],
   ["absent with the whole table", { rates: {}, vsize: {} }], ["absent with no table at all", undefined],
+  ["above MAX_SAFE_INTEGER", at({ [A]: Number.MAX_SAFE_INTEGER + 1 })],
 ]) {
   const said = refusal(() => v2.feeFor("repay", A, table, () => "GOLD"));
   ok(`a rate that is ${what} is refused, naming the asset`, said.includes("no exchange rate for GOLD"), said);
 }
-ok("a table without the fee rate or the scale is refused, never filled in",
-   ["feerate_rfa_per_kvb", "rate_scale"].every((k) =>
-     refusal(() => v2.feeFor("repay", A, { ...at({ [A]: 100000000 }), [k]: undefined })).includes("no fee rate for this chain")));
+const oddRfa = ["take", "top_up", "repay"].map((k) =>
+  v2.feeFor(k, A, { rates: { [A]: 100000000 }, rate_scale: 100000000, feerate_rfa_per_kvb: 2001 }));
+ok("a non-divisible feerate rounds up in the first step too", oddRfa.join() === "2001,1301,1641", oddRfa.join());
+for (const [k, labelText] of [["feerate_rfa_per_kvb", "fee rate (feerate_rfa_per_kvb)"], ["rate_scale", "rate scale (rate_scale)"]]) {
+  for (const bad of [undefined, 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const said = refusal(() => v2.feeFor("repay", A, { ...at({ [A]: 100000000 }), [k]: bad }, () => "GOLD"));
+    ok(`invalid ${k}=${bad} is refused naming field and asset`,
+       said.includes(labelText) && said.includes("for GOLD"), said);
+  }
+}
+const hugeSaid = refusal(() => v2.feeFor("take", A, { rates: { [A]: 1 }, rate_scale: 100000000, feerate_rfa_per_kvb: 1000000000 }, () => "DUST"));
+ok("a fee exceeding MAX_SAFE_INTEGER is refused naming the asset",
+   hugeSaid.includes("for DUST") && hugeSaid.includes("safe integer"), hugeSaid);
+const tightOffer = { ...o, offer: { ...o.offer, lot: "2000" }, coin: { ...o.coin, amount: "4000" } };
+const lotRefused = refusal(() => v2.takeSpend(tightOffer, {
+  borrowerSpk: borrower, lockTime: 1790000000,
+  fees: at({ [oc.offer.terms.debt_asset]: 100000000 }),
+  genesis: G,
+}));
+ok("a take whose fee meets or exceeds the lot is refused", lotRefused.includes("more than the lot"), lotRefused);
 const only = (asset) => ({ fees: at({ [asset]: 100000000 }), label: (a) => (a === t.debt_asset ? "DEBT" : "COLL"), genesis: G });
 ok("a take and a repayment are refused when only the collateral has a rate, a top-up when only the debt has",
    refusal(() => v2.takeSpend(o, { borrowerSpk: borrower, lockTime: 1790000000, ...only(t.collateral_asset) })).includes("for DEBT")

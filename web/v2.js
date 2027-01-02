@@ -225,7 +225,8 @@ export function pinned() { return PIN !== null; }
 // harness record l1, rounded up for change), for the fee the page proposes.
 export const VSIZE = { take: 1000, top_up: 650, repay: 820 };
 
-const positive = (x) => (Number.isInteger(x) && x > 0 ? BigInt(x) : null);
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+const positive = (x) => (Number.isSafeInteger(x) && x > 0 ? BigInt(x) : null);
 
 /**
  * The fee for a spend of `kind`, in atoms of `asset`, from `fees`, the table
@@ -240,10 +241,17 @@ export function feeFor(kind, asset, fees, label = (a) => short(a)) {
   if (!rate)
     throw new Error(`the book publishes no exchange rate for ${label(asset)}, so the network fee cannot be priced: ` +
                     "a version 2 spend pays its fee in the asset it moves");
-  const perKvb = positive(fees.feerate_rfa_per_kvb), scale = positive(fees.rate_scale);
-  if (!perKvb || !scale) throw new Error("the book publishes no fee rate for this chain, so the network fee cannot be priced");
+  const perKvb = positive(fees.feerate_rfa_per_kvb);
+  if (!perKvb)
+    throw new Error(`the book publishes no valid fee rate (feerate_rfa_per_kvb) for this chain, so the network fee for ${label(asset)} cannot be priced`);
+  const scale = positive(fees.rate_scale);
+  if (!scale)
+    throw new Error(`the book publishes no valid rate scale (rate_scale) for this chain, so the network fee for ${label(asset)} cannot be priced`);
   const rfa = (perKvb * BigInt(VSIZE[kind]) + 999n) / 1000n;
-  return Number((rfa * scale + rate - 1n) / rate);
+  const atoms = (rfa * scale + rate - 1n) / rate;
+  if (atoms > MAX_SAFE)
+    throw new Error(`the network fee for ${label(asset)} exceeds the safe integer range`);
+  return Number(atoms);
 }
 
 const hexOfHash = (spk) => bytesToHex(sha256(hexToBytes(spk)));
