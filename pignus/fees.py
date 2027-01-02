@@ -17,11 +17,16 @@ on purpose, because a fee paid at exactly the floor stops relaying the moment
 its asset's rate drifts down between composition and inclusion.
 """
 
+import math
+
 from . import atoms
 
 RATE_SCALE = 100_000_000
 # 20x the 100 rfa/kvB relay floor: the same margin the web wallet carries.
 DEFAULT_FEERATE_RFA_PER_KVB = 2000
+# The most a caller may name. Far past any real fee, and far short of where a
+# float starts being written in scientific notation.
+MAX_FEERATE_RFA_PER_KVB = 1_000_000_000
 # The node's dust relay rate (DUST_RELAY_TX_FEE, src/policy/policy.h) and the
 # byte count its dust threshold charges for an explicit output plus its spend.
 DUST_RELAY_RFA_PER_KVB = 100
@@ -139,18 +144,29 @@ def wallet_fee_rate(node, asset, feerate_kvb=None):
     Naming a rate is what lets a send work on a node with no fee history and no
     fallback fee. An asset the node publishes no positive rate for is refused.
     """
+    if feerate_kvb is None:
+        feerate_kvb = DEFAULT_FEERATE_RFA_PER_KVB
+    try:
+        if isinstance(feerate_kvb, bool):
+            raise TypeError("a bool is not a feerate")
+        val = float(feerate_kvb)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"a feerate must be a number of reference atoms per "
+                         f"kvB, not {feerate_kvb!r}") from None
+    # Checked before rounding, which would lift 0.6 to a rate the node takes.
+    if not (math.isfinite(val) and 1 <= val <= MAX_FEERATE_RFA_PER_KVB):
+        raise ValueError(f"a feerate of {feerate_kvb} reference atoms per kvB "
+                         f"is not one a transaction can pay: it must be at "
+                         f"least 1 and at most {MAX_FEERATE_RFA_PER_KVB}")
+    rate = round(val / 1000, 3)
+    if not (math.isfinite(rate) and rate > 0):
+        raise ValueError(f"a feerate of {feerate_kvb} reference atoms per kvB "
+                         f"rounds to {rate} per vbyte, which pays nothing")
     if not fee_table(node)["rates"].get(asset):
         raise ValueError(
             f"the node publishes no positive fee exchange rate for "
             f"{str(asset)[:12]}..., so it cannot pay this transaction's fee: "
             f"choose a fee asset the node prices")
-    if feerate_kvb is None:
-        feerate_kvb = DEFAULT_FEERATE_RFA_PER_KVB
-    rate = round(float(feerate_kvb) / 1000, 3)
-    if not rate > 0:
-        raise ValueError(f"a feerate of {feerate_kvb} reference atoms per kvB "
-                         f"is not one a transaction can pay: it must be at "
-                         f"least 1")
     return rate
 
 

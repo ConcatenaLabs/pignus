@@ -1065,7 +1065,8 @@ def cmd_repo_fund(args):
         return 0
     txid = node.sendtoaddress(address=addr, amount=units(t.bond()),
                               assetlabel=t.debt_asset,
-                              fee_asset_label=fee_asset)
+                              fee_asset_label=fee_asset,
+                              fee_rate=F.wallet_fee_rate(node, fee_asset))
     # The wallet orders its own outputs, so the bond is not necessarily first;
     # the same check repo-verify makes finds it, and confirms the bond landed
     # explicit, in the right asset and at exactly the right amount.

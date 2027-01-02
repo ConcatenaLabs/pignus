@@ -9,6 +9,10 @@ half of all keys, a terms document that round-trips into a different loan. They
 run in a second and need no daemon.
 """
 
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import secrets
@@ -1247,14 +1251,48 @@ def test_wallet_sends_name_their_fee_rate():
 
     check("a feerate is cut to the three decimals the node reads",
           F.wallet_fee_rate(Node(), even, 1234.5678) == 1.235)
-    for bad in (0, -1, 0.4):
+    check("the least and the most a caller may name are both taken",
+          F.wallet_fee_rate(Node(), even, 1) == 0.001
+          and F.wallet_fee_rate(Node(), even, 1e9) == 1e6)
+    for bad in (0, -1, 0.4, 0.5, 0.6, True, False, float("inf"),
+                float("-inf"), float("nan"), 1e20, 10 ** 400, "fast", [2000]):
         try:
             F.wallet_fee_rate(Node(), even, bad)
             refused = False
         except ValueError:
             refused = True
-        check(f"a feerate of {bad} is refused, not replaced by the default",
-              refused)
+        check(f"a feerate of {str(bad)[:12]} is refused, not replaced by the "
+              f"default", refused)
+
+    # Nothing to prepare is nothing to send, so an unpriced fee asset is not
+    # looked up. `object()` has no RPC to answer: any call at all raises.
+    check("prepare_explicit with nothing to prepare asks the node nothing",
+          V.prepare_explicit(object(), {}, unlisted) == [])
+    try:
+        V.prepare_explicit(object(), {}, "")
+        refused = False
+    except ValueError:
+        refused = True
+    check("but it still wants a fee asset named", refused)
+
+    # The command line's own wallet send is held to the same rule.
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                        "bin", "pignus-cli")
+    spec = importlib.util.spec_from_loader(
+        "pcli_units", importlib.machinery.SourceFileLoader("pcli_units", path))
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    node = Node()
+    cli.node_from = lambda args: node
+    cli._repo_terms = lambda args: SimpleNamespace(
+        script_pubkey=lambda: b"\x51", bond=lambda: COIN, debt_asset=debt,
+        verify_funding=lambda node, txid: {"n": 0})
+    with contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        rc = cli.cmd_repo_fund(SimpleNamespace(
+            fee_amount=None, fee_asset=cheap, dry_run=False))
+    check("repo-fund names its fee rate too",
+          rc == 0 and node.asked == [(cheap, 2, False)], str(node.asked))
 
 
 def main():
