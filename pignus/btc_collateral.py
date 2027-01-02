@@ -1032,11 +1032,15 @@ class NotBroadcast(Exception):
 
 
 def _pay_into(node, spk, asset, amount, *, change_spk=None, fee_asset=None,
-              fee=None, flow="btcrepay"):
+              fee=None, flow="btcrepay", on_signed=None):
     """Pay `amount` atoms of `asset` into `spk`, explicitly, from a node wallet.
 
     A covenant reads the values it checks, so every input must be explicit and
     the payment must be explicit too. Returns (txid, vout).
+
+    `on_signed(txid, vout)` is called with the signed payment's own outpoint
+    before it is broadcast, so a caller can record which payment to look for
+    if the answer is lost. If it raises, nothing is sent.
     """
     try:
         m, _ = _seq_tf()
@@ -1084,6 +1088,9 @@ def _pay_into(node, spk, asset, amount, *, change_spk=None, fee_asset=None,
         signed = node.signrawtransactionwithwallet(tx.serialize().hex())
         if not signed["complete"]:
             raise ValueError("the wallet could not sign this payment's inputs")
+        if on_signed is not None:
+            on_signed(node.decoderawtransaction(signed["hex"])["txid"],
+                      _find_vout(node, signed["hex"], spk))
     except Exception as e:                              # noqa: BLE001
         raise NotBroadcast(f"{type(e).__name__}: {e}") from e
     txid = node.sendrawtransaction(signed["hex"])
@@ -1111,17 +1118,20 @@ def pay_repayment(node, loan, change_spk=None, fee=None, fee_asset=None):
                      change_spk=change_spk, fee_asset=fee_asset, fee=fee)
 
 
-def pay_disbursement(node, loan, change_spk=None, fee=None, fee_asset=None):
+def pay_disbursement(node, loan, change_spk=None, fee=None, fee_asset=None,
+                     on_signed=None):
     """The LENDER pays the principal into the hashlocked CLAIM/REFUND output
     the borrower can only open by publishing `w`.
 
     This is what makes origination atomic: the borrower cannot take the money
     without releasing the collateral into the vault, and the lender cannot keep
-    collateral they never paid for. Returns (txid, vout).
+    collateral they never paid for. Returns (txid, vout). `on_signed` is
+    given that outpoint before the broadcast; see `_pay_into`.
     """
     principal = int(loan.principal) or int(loan.debt)
     return _pay_into(node, loan.disbursement_spk(), loan.debt_asset, principal,
-                     change_spk=change_spk, fee_asset=fee_asset, fee=fee)
+                     change_spk=change_spk, fee_asset=fee_asset, fee=fee,
+                     on_signed=on_signed)
 
 
 def _payee_spk(prog_hex, ver):
