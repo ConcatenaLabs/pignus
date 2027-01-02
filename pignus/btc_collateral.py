@@ -2182,21 +2182,27 @@ def funding_confirmed(btc_node, loan, funding_txid, funding_vout,
     return ok
 
 
-def disburse_principal(seq_node, loan, borrower_seq_spk_hex, fee_asset=None):
+def disburse_principal(seq_node, loan, borrower_seq_spk_hex, fee_asset=None,
+                       feerate=None):
     """Pay the principal straight to a borrower's own address.
 
     The plain, unconditional payment: only for a loan with no pre-vault, where
     origination is not atomic and the borrower is trusting the lender. Every
     loan that carries `h_w` should use `pay_disbursement` instead, which the
     borrower can only open by starting the loan.
+
+    `feerate` is in reference atoms per kvB (see `fees.wallet_fee_rate`).
     """
+    from . import fees as F
     principal = int(loan.principal) or int(loan.debt)
     desc = seq_node.getdescriptorinfo(f"raw({borrower_seq_spk_hex})")["descriptor"]
     addr = seq_node.deriveaddresses(desc)[0]
     if fee_asset is None:
         fee_asset, _ = seq_fee_choice(seq_node, prefer=(loan.debt_asset,),
                                       flow="btcrepay")
+    fee_rate = F.wallet_fee_rate(seq_node, fee_asset, feerate)
     return seq_node.sendtoaddress(address=addr,
                                   amount=_units(principal),
                                   assetlabel=loan.debt_asset,
-                                  fee_asset_label=fee_asset)
+                                  fee_asset_label=fee_asset,
+                                  fee_rate=fee_rate)

@@ -1122,11 +1122,147 @@ def test_beacon_rotation_keeps_its_change_whole():
     check("and one atom less is refused", refused)
 
 
+def test_wallet_sends_name_their_fee_rate():
+    """Every wallet send passes the same `fee_rate`, whatever pays the fee.
+
+    The node takes it in reference atoms per vbyte and converts the fee into
+    the fee asset itself. A rate already divided by the asset's price would be
+    converted twice: a hundredfold overpay in an asset worth a hundredth of a
+    reference unit, and a send under the relay floor in one worth a hundred.
+    """
+    print("a wallet send names its own fee rate")
+    from types import SimpleNamespace                     # noqa: PLC0415
+    from pignus import btc_collateral as BC, fees as F    # noqa: PLC0415
+    from pignus import vault as V, vault2 as V2           # noqa: PLC0415
+
+    even, dear, cheap = "a1" * 32, "a2" * 32, "a3" * 32
+    zero, unlisted, debt = "a4" * 32, "a5" * 32, "a6" * 32
+
+    class Node:
+        """Records what each send asks the wallet for. There is no fallback
+        fee: a send that names no rate fails as it does on such a node."""
+
+        def __init__(self):
+            self.asked = []
+
+        def getfeeexchangerates(self):
+            return {"even": COIN, dear: 100 * COIN, cheap: COIN // 100,
+                    zero: 0}
+
+        def dumpassetlabels(self):
+            return {"even": even}
+
+        def getnetworkinfo(self):
+            return {"relayfee": 0.000001}
+
+        def getblockchaininfo(self):
+            return {"chain": "regtest"}
+
+        def getdescriptorinfo(self, desc):
+            return {"descriptor": desc}
+
+        def deriveaddresses(self, desc):
+            return ["addr"]
+
+        def getnewaddress(self, *a):
+            return "addr"
+
+        def getaddressinfo(self, addr):
+            return {"unconfidential": addr}
+
+        def _ask(self, asset, kw):
+            if "fee_rate" not in kw:
+                raise RuntimeError("Fee estimation failed. Fallbackfee is "
+                                   "disabled.")
+            self.asked.append((asset, kw["fee_rate"], "replaceable" in kw))
+
+        def sendtoaddress(self, **kw):
+            self._ask(kw["fee_asset_label"], kw)
+            return "ef" * 32
+
+        def createrawtransaction(self, inputs, outs):
+            return "raw"
+
+        def fundrawtransaction(self, raw, options):
+            self._ask(options["fee_asset"], options)
+            return {"hex": options["fee_asset"]}
+
+        def decoderawtransaction(self, raw):
+            return {"vout": [{"value": 0.000005, "asset": raw,
+                              "scriptPubKey": {"type": "fee", "hex": ""}}]}
+
+        def blindrawtransaction(self, raw):
+            return raw
+
+        def signrawtransactionwithwallet(self, raw):
+            return {"hex": raw, "complete": True}
+
+        def sendrawtransaction(self, raw):
+            return "ef" * 32
+
+    offer = SimpleNamespace(lot=COIN, terms=SimpleNamespace(debt_asset=debt),
+                            script_pubkey=lambda: "5120" + "22" * 32)
+    loan = SimpleNamespace(principal=COIN, debt=COIN, debt_asset=debt)
+    sends = (
+        ("fund_offer", lambda node, asset, **kw:
+            V2.fund_offer(node, offer, 1, fee_asset=asset, **kw)),
+        ("prepare_explicit", lambda node, asset, **kw:
+            V.prepare_explicit(node, {debt: COIN}, asset, **kw)),
+        ("disburse_principal", lambda node, asset, **kw:
+            BC.disburse_principal(node, loan, "5120" + "22" * 32,
+                                  fee_asset=asset, **kw)),
+    )
+    for name, send in sends:
+        for label, asset in (("1:1", even), ("100x", dear), ("0.01x", cheap)):
+            node = Node()
+            send(node, asset)
+            check(f"{name} asks for 2 reference atoms per vbyte in a {label} "
+                  f"asset", node.asked == [(asset, 2, False)], str(node.asked))
+        node = Node()
+        send(node, cheap, feerate=3500)
+        check(f"{name} takes the caller's own feerate, unconverted",
+              node.asked == [(cheap, 3.5, False)], str(node.asked))
+        for label, asset in (("no", unlisted), ("a zero", zero)):
+            node = Node()
+            try:
+                send(node, asset)
+                why = "sent"
+            except ValueError as e:
+                why = str(e)
+            check(f"{name} refuses a fee asset with {label} exchange rate, by "
+                  f"name, and sends nothing",
+                  "no positive fee exchange rate" in why and asset[:12] in why
+                  and not node.asked, why)
+
+    # fund_offer pays in the debt asset when told nothing else, and that
+    # default is held to the same rule as a named one.
+    node = Node()
+    try:
+        V2.fund_offer(node, offer, 1)
+        why = "sent"
+    except ValueError as e:
+        why = str(e)
+    check("fund_offer's default fee asset is checked too",
+          debt[:12] in why and not node.asked, why)
+
+    check("a feerate is cut to the three decimals the node reads",
+          F.wallet_fee_rate(Node(), even, 1234.5678) == 1.235)
+    for bad in (0, -1, 0.4):
+        try:
+            F.wallet_fee_rate(Node(), even, bad)
+            refused = False
+        except ValueError:
+            refused = True
+        check(f"a feerate of {bad} is refused, not replaced by the default",
+              refused)
+
+
 def main():
     for fn in (test_vectors, test_terms, test_amount_strings,
                test_price_freshness_is_two_sided,
                test_repurchase_states,
                test_fee_is_priced_in_the_asset_that_pays_it,
+               test_wallet_sends_name_their_fee_rate,
                test_cross_chain_amount_strings,
                test_page_shaped_terms, test_oracle,
                test_amounts,

@@ -127,6 +127,33 @@ def fee_atoms(rate, vsize, feerate_kvb=DEFAULT_FEERATE_RFA_PER_KVB):
     return max(1, -(-rfa * RATE_SCALE // int(rate)))
 
 
+def wallet_fee_rate(node, asset, feerate_kvb=None):
+    """The `fee_rate` a Sequentia wallet send paying its fee in `asset` passes.
+
+    In reference atoms per vbyte, whatever the asset: the node prices the
+    transaction's size at this rate and converts the result into the fee asset
+    itself (`CFeeRate::GetFee`), so dividing by the asset's rate here as well
+    would convert twice. `feerate_kvb` is in reference atoms per kvB, like
+    everywhere else in this module, and the node reads at most three decimals.
+
+    Naming a rate is what lets a send work on a node with no fee history and no
+    fallback fee. An asset the node publishes no positive rate for is refused.
+    """
+    if not fee_table(node)["rates"].get(asset):
+        raise ValueError(
+            f"the node publishes no positive fee exchange rate for "
+            f"{str(asset)[:12]}..., so it cannot pay this transaction's fee: "
+            f"choose a fee asset the node prices")
+    if feerate_kvb is None:
+        feerate_kvb = DEFAULT_FEERATE_RFA_PER_KVB
+    rate = round(float(feerate_kvb) / 1000, 3)
+    if not rate > 0:
+        raise ValueError(f"a feerate of {feerate_kvb} reference atoms per kvB "
+                         f"is not one a transaction can pay: it must be at "
+                         f"least 1")
+    return rate
+
+
 def pick_fee(table, holdings, flow, prefer=(), committed=None):
     """Choose a fee asset from what a wallet holds: (asset, atoms).
 

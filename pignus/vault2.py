@@ -901,14 +901,19 @@ def compose_refund(node, offer, ocoin, change_spk, feerate=None):
     return s
 
 
-def fund_offer(node, offer, lots, fee_asset=None):
-    """Pay `lots` lots to the offer's address from the wallet, explicitly."""
+def fund_offer(node, offer, lots, fee_asset=None, feerate=None):
+    """Pay `lots` lots to the offer's address from the wallet, explicitly.
+
+    `feerate` is in reference atoms per kvB (see `fees.wallet_fee_rate`)."""
+    from . import fees as F
     from .vault import _explicit_utxos  # noqa: F401  (the same explicit-coin rule)
+    fee_asset = fee_asset or offer.terms.debt_asset
+    fee_rate = F.wallet_fee_rate(node, fee_asset, feerate)
     spk = offer.script_pubkey()
     addr = SA.segwit_v1_address(_hrp(node), bytes.fromhex(spk)[2:])
     return node.sendtoaddress(address=addr, amount=_units(int(lots) * offer.lot),
                               assetlabel=offer.terms.debt_asset,
-                              fee_asset_label=fee_asset or offer.terms.debt_asset)
+                              fee_asset_label=fee_asset, fee_rate=fee_rate)
 
 
 # The unblinded segwit prefix of each chain the node can run (src/chainparams.cpp):
