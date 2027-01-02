@@ -225,9 +225,25 @@ export function pinned() { return PIN !== null; }
 // harness record l1, rounded up for change), for the fee the page proposes.
 export const VSIZE = { take: 1000, top_up: 650, repay: 820 };
 
-/** The fee for a spend of `kind` at `ratePerKvb` atoms of its fee asset per 1,000 vB. */
-export function feeFor(kind, ratePerKvb) {
-  return Number((BigInt(VSIZE[kind]) * BigInt(ratePerKvb) + 999n) / 1000n);
+const positive = (x) => (Number.isInteger(x) && x > 0 ? BigInt(x) : null);
+
+/**
+ * The fee for a spend of `kind`, in atoms of `asset`, from `fees`, the table
+ * the book serves at /v1/fees (its node's exchange rates and the fee rate in
+ * reference units). A version 2 spend pays its fee in the asset it moves, so
+ * an asset without a positive rate is refused, never priced at a guess. The
+ * rounding is fees.fee_atoms's: up to a whole reference unit, then up to a
+ * whole atom. `label` names an asset in the refusal.
+ */
+export function feeFor(kind, asset, fees, label = (a) => short(a)) {
+  const rate = positive(fees?.rates?.[asset]);
+  if (!rate)
+    throw new Error(`the book publishes no exchange rate for ${label(asset)}, so the network fee cannot be priced: ` +
+                    "a version 2 spend pays its fee in the asset it moves");
+  const perKvb = positive(fees.feerate_rfa_per_kvb), scale = positive(fees.rate_scale);
+  if (!perKvb || !scale) throw new Error("the book publishes no fee rate for this chain, so the network fee cannot be priced");
+  const rfa = (perKvb * BigInt(VSIZE[kind]) + 999n) / 1000n;
+  return Number((rfa * scale + rate - 1n) / rate);
 }
 
 const hexOfHash = (spk) => bytesToHex(sha256(hexToBytes(spk)));
@@ -257,13 +273,13 @@ const slotsOf = (debt, last) => ({ DEBT_OUT: hexOf(debt, 8), LAST_TIME: hexOf(la
  * debt asset, to the borrower. The wallet adds its own collateral and the
  * change (`fund`).
  */
-export function takeSpend(o, { borrowerSpk, lockTime, ratePerKvb, genesis, collateral }) {
+export function takeSpend(o, { borrowerSpk, lockTime, fees, label, genesis, collateral }) {
   const offer = o.offer, t = offer.terms;
   const coll = BigInt(collateral ?? offer.collateral);
   if (coll < BigInt(offer.collateral)) throw new Error(`the offer needs at least ${offer.collateral} atoms of collateral`);
   const coin = o.coin;
   if (!coin || BigInt(coin.amount) < BigInt(offer.lot)) throw new Error("the offer's coin holds less than one lot");
-  const fee = feeFor("take", ratePerKvb);
+  const fee = feeFor("take", t.debt_asset, fees, label);
   if (BigInt(fee) >= BigInt(offer.lot)) throw new Error("the fee is more than the lot");
   const vt = { ...t, borrower_spk: borrowerSpk };
   const vault = vaultInstance(vt, offer.debt, lockTime, genesis);
@@ -286,13 +302,13 @@ function vaultCoin(l) {
 }
 
 /** A top-up of the live loan `l` by `add` atoms of collateral, the fee in the collateral; the wallet funds it. */
-export function topUpSpend(l, { add, ratePerKvb, genesis }) {
+export function topUpSpend(l, { add, fees, label, genesis }) {
   const { cur, coin } = vaultCoin(l), t = l.terms;
   if (BigInt(add) <= 0n) throw new Error("a top-up adds at least one atom");
   return { templateHash: vaultPin(t).hash, instance: vaultInstance(t, cur.debt, cur.last_time, genesis), fund: true,
     request: { path: "top_up", coin, inputs: [{ is: "contract" }],
       outputs: [{ to: "contract", script: cur.spk, asset: t.collateral_asset, amount: Number(BigInt(cur.amount) + BigInt(add)) },
-                { to: "fee", asset: t.collateral_asset, amount: feeFor("top_up", ratePerKvb) }],
+                { to: "fee", asset: t.collateral_asset, amount: feeFor("top_up", t.collateral_asset, fees, label) }],
       spender: { PATH: "Left(Right(()))" } } };
 }
 
@@ -302,13 +318,13 @@ export function topUpSpend(l, { add, ratePerKvb, genesis }) {
  * In part, output 0 is the vault again owing the rest; in full, output 0
  * returns the collateral to the borrower's script, which is the wallet's.
  */
-export function repaySpend(l, { amount, ratePerKvb, genesis }) {
+export function repaySpend(l, { amount, fees, label, genesis }) {
   const { cur, coin } = vaultCoin(l), t = l.terms;
   let a = BigInt(amount);
   if (a <= 0n) throw new Error("a repayment is at least one atom");
   const debt = BigInt(cur.debt);
   if (a > debt) a = debt;
-  const fee = feeFor("repay", ratePerKvb);
+  const fee = feeFor("repay", t.debt_asset, fees, label);
   const full = a === debt;
   if (full && !t.borrower_spk) throw new Error("a full repayment pays the borrower's script, which this book does not know for this loan");
   const first = full

@@ -1489,8 +1489,10 @@ and the fee, recomputes the offer's or the vault's script and every vault the
 spend opens or returns to, runs the program against the final transaction,
 shows its own five points with the wallet's balance change in every asset,
 and signs only the digest of what it showed, with the wallet's funding keys
-on the wallet's own inputs. A liquidation, a recovery and a refund are given
-as the `pignus-cli` command that makes them.
+on the wallet's own inputs. The page names the fee in the asset the spend
+moves, priced as the CLI prices it from the rates at `/v1/fees`, and refuses a
+spend whose asset has no rate there. A liquidation, a recovery and a refund are
+given as the `pignus-cli` command that makes them.
 
 ### 10.8 Native BTC collateral
 

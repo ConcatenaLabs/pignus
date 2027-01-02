@@ -84,7 +84,12 @@ const oc = vectors.terms_cases.find((x) => x.offer);
 const o = { offer_id: "o1", status: "open", offer: oc.offer, spk: oc.script_pubkey,
             coin: { txid: "aa".repeat(32), vout: 1, amount: String(2n * BigInt(oc.offer.lot)) } };
 const borrower = "0014" + "11".repeat(20);
-const tk = v2.takeSpend(o, { borrowerSpk: borrower, lockTime: 1790000000, ratePerKvb: 2000, genesis: G });
+// The book's /v1/fees, the debt assets at one rate and the collateral at
+// another, so a fee priced at the other asset's rate shows.
+const at = (rates) => ({ rates, rate_scale: 100000000, feerate_rfa_per_kvb: 2000 });
+const fees = at(Object.fromEntries(vectors.terms_cases.map((x) => x.terms || x.offer.terms)
+  .flatMap((x) => [[x.debt_asset, 100000000], [x.collateral_asset, 300000000]])));
+const tk = v2.takeSpend(o, { borrowerSpk: borrower, lockTime: 1790000000, fees, genesis: G });
 const vt = { ...oc.offer.terms, borrower_spk: borrower };
 ok("a take spends the offer's coin at its recomputed script, funded by the wallet",
    tk.templateHash === vectors.offer.hash && tk.fund === true && tk.request.coin.script_pubkey === oc.script_pubkey
@@ -97,30 +102,68 @@ ok("the rest returns to the offer, the lot less the fee to the borrower, the fee
    tk.request.outputs[1].to === "contract" && tk.request.outputs[1].script === oc.script_pubkey
    && tk.request.outputs[2].to === "wallet" && tk.request.outputs[2].script === borrower
    && tk.request.outputs[3].to === "fee" && tk.request.outputs[3].asset === oc.offer.terms.debt_asset
-   && tk.request.outputs[3].amount === v2.feeFor("take", 2000));
+   && tk.request.outputs[3].amount === 2000
+   && tk.request.outputs[2].amount === Number(oc.offer.lot) - 2000);
 ok("the take's witness names the borrower's script hash", /^Left\(0x[0-9a-f]{64}\)$/.test(tk.request.spender.PATH)
    && tk.request.spender.PATH.includes(tk.request.outputs[0].open.params.BORROWER));
 const live = { ...structuredClone(loan), terms: { ...t, borrower_spk: borrower } };
 live.line[0].vout = 0;
 live.line[0].spk = v2.vaultSpk(live.terms, c.debt, c.last_time);
-const part = v2.repaySpend(live, { amount: "1000", ratePerKvb: 2000, genesis: G });
+const part = v2.repaySpend(live, { amount: "1000", fees, genesis: G });
 ok("a partial repayment returns the vault owing the rest and pays the lender",
    part.request.outputs[0].to === "contract"
    && part.request.outputs[0].script === v2.vaultSpk(live.terms, BigInt(c.debt) - 1000n, c.last_time)
    && part.request.outputs[1].script === t.lender_spk && part.request.outputs[1].amount === 1000
+   && part.request.outputs[2].to === "fee" && part.request.outputs[2].asset === t.debt_asset
+   && part.request.outputs[2].amount === 1640
    && part.request.next_slots.LAST_TIME === live.line[0].last_time.toString(16).padStart(8, "0")
    && part.request.spender.PATH === "Left(Left(()))");
-const full = v2.repaySpend(live, { amount: String(BigInt(c.debt) + 5n), ratePerKvb: 2000, genesis: G });
+const full = v2.repaySpend(live, { amount: String(BigInt(c.debt) + 5n), fees, genesis: G });
 ok("a full repayment returns the collateral to the borrower's script and pays exactly the debt",
    full.request.outputs[0].to === "wallet" && full.request.outputs[0].script === borrower
    && full.request.outputs[1].amount === Number(c.debt) && !full.request.next_slots);
 let threw = "";
-try { v2.repaySpend({ ...live, terms: { ...t, borrower_spk: "" } }, { amount: String(c.debt), ratePerKvb: 2000, genesis: G }); } catch (e) { threw = e.message; }
+try { v2.repaySpend({ ...live, terms: { ...t, borrower_spk: "" } }, { amount: String(c.debt), fees, genesis: G }); } catch (e) { threw = e.message; }
 ok("a full repayment of a loan whose borrower script is unknown is refused", threw.includes("borrower's script"));
-const tu = v2.topUpSpend(live, { add: "5000", ratePerKvb: 2000, genesis: G });
+const tu = v2.topUpSpend(live, { add: "5000", fees, genesis: G });
 ok("a top-up keeps the vault's script, adds the collateral, and pays its fee in the collateral",
    tu.request.outputs[0].script === live.line[0].spk && tu.request.outputs[0].amount === Number(live.line[0].amount) + 5000
-   && tu.request.outputs[1].asset === t.collateral_asset && tu.request.spender.PATH === "Left(Right(()))");
+   && tu.request.outputs[1].asset === t.collateral_asset
+   && tu.request.outputs[1].amount === 434 && tu.request.spender.PATH === "Left(Right(()))");
+
+// --- the fee, priced in the asset the spend moves at the node's rate for it
+// Every amount is what fees.fee_atoms gives for vault2.VSIZE; the sweep in
+// tests/test_arith_parity.py compares the two over many more rates.
+const A = "ab".repeat(32);
+for (const [what, rate, take, topUp, repay] of [
+  ["at 1:1 is the reference fee", 100000000, 2000, 1300, 1640],
+  ["of a dear asset (GOLD at 3,000) is one atom, not 2,000", 300000000000, 1, 1, 1],
+  ["of a cheap asset (rate 1e5) is a thousand times the atoms", 100000, 2000000, 1300000, 1640000],
+  ["of an asset at the lowest rate there is stays exact", 1, 200000000000, 130000000000, 164000000000],
+  ["that does not divide is rounded up", 300000000, 667, 434, 547],
+  ["is rounded once per spend, not once per kvB", 60000000000, 4, 3, 3],
+]) {
+  const got = ["take", "top_up", "repay"].map((k) => v2.feeFor(k, A, at({ [A]: rate })));
+  ok("a fee " + what, got.join() === [take, topUp, repay].join(), got.join());
+}
+const refusal = (f) => { try { f(); return ""; } catch (e) { return e.message; } };
+for (const [what, table] of [
+  ["missing", at({ ["cd".repeat(32)]: 100000000 })], ["zero", at({ [A]: 0 })], ["negative", at({ [A]: -5 })],
+  ["null", at({ [A]: null })], ["not a number", at({ [A]: "cheap" })], ["NaN", at({ [A]: NaN })],
+  ["fractional", at({ [A]: 0.5 })], ["infinite", at({ [A]: Infinity })],
+  ["absent with the whole table", { rates: {}, vsize: {} }], ["absent with no table at all", undefined],
+]) {
+  const said = refusal(() => v2.feeFor("repay", A, table, () => "GOLD"));
+  ok(`a rate that is ${what} is refused, naming the asset`, said.includes("no exchange rate for GOLD"), said);
+}
+ok("a table without the fee rate or the scale is refused, never filled in",
+   ["feerate_rfa_per_kvb", "rate_scale"].every((k) =>
+     refusal(() => v2.feeFor("repay", A, { ...at({ [A]: 100000000 }), [k]: undefined })).includes("no fee rate for this chain")));
+const only = (asset) => ({ fees: at({ [asset]: 100000000 }), label: (a) => (a === t.debt_asset ? "DEBT" : "COLL"), genesis: G });
+ok("a take and a repayment are refused when only the collateral has a rate, a top-up when only the debt has",
+   refusal(() => v2.takeSpend(o, { borrowerSpk: borrower, lockTime: 1790000000, ...only(t.collateral_asset) })).includes("for DEBT")
+   && refusal(() => v2.repaySpend(live, { amount: "1000", ...only(t.collateral_asset) })).includes("for DEBT")
+   && refusal(() => v2.topUpSpend(live, { add: "5000", ...only(t.debt_asset) })).includes("for COLL"));
 
 // --- several oracles, and their bonds
 const tc = vectors.terms_cases.find((x) => x.terms && v2.isThreshold(x.terms) && x.terms.oracles.length === 3
@@ -162,7 +205,7 @@ ok("a 2-of-3 loan is shown with the record two of them signed alike, its five po
 // The spends of a loan of several oracles name the threshold templates: the
 // wallet's engine checks the request's template against the instance's.
 const ttk = v2.takeSpend({ ...toffer, coin: { ...toffer.coin, amount: String(toc.offer.lot) } },
-                         { borrowerSpk: borrower, lockTime: 1790000000, ratePerKvb: 2000, genesis: G });
+                         { borrowerSpk: borrower, lockTime: 1790000000, fees, genesis: G });
 ok("a 2-of-3 take names the threshold offer and opens a threshold vault",
    ttk.templateHash === vectors.offer_threshold.hash && ttk.instance.template_hash === vectors.offer_threshold.hash
    && ttk.request.outputs[0].open.template_hash === vectors.vault_threshold.hash
@@ -170,8 +213,8 @@ ok("a 2-of-3 take names the threshold offer and opens a threshold vault",
    ttk.templateHash);
 const tlive = { ...structuredClone(tloan), terms: { ...tc.terms, borrower_spk: borrower } };
 tlive.line[0].vout = 0;
-const ttu = v2.topUpSpend(tlive, { add: "5000", ratePerKvb: 2000, genesis: G });
-const trp = v2.repaySpend(tlive, { amount: "1000", ratePerKvb: 2000, genesis: G });
+const ttu = v2.topUpSpend(tlive, { add: "5000", fees, genesis: G });
+const trp = v2.repaySpend(tlive, { amount: "1000", fees, genesis: G });
 ok("a 2-of-3 top-up and repayment name the threshold vault, as their instances do",
    [ttu, trp].every((x) => x.templateHash === vectors.vault_threshold.hash
                            && x.instance.template_hash === vectors.vault_threshold.hash)
