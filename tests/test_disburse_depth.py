@@ -19,11 +19,14 @@ that grows with the loan, and nothing a caller passes may go under it.
      chain is asked anything, --force or not, and nothing is paid short of it.
   4. `btc-respond`: its `disburse_conf` covers every loan at once, so it is a
      minimum, and a loan that needs more waits for its own floor, without
-     holding up another loan in the same pass.
+     holding up another loan in the same pass. Neither does a take whose
+     amount is not valid. A configured value that is not a whole number, or is
+     under two, stops the responder at startup.
 
 Offline: both nodes and the book are stand-ins.
 """
 
+import argparse
 import contextlib
 import dataclasses
 import importlib.machinery
@@ -59,9 +62,16 @@ CURVE = (
 SIZES = ((20_000, 2), (COIN // 10, 3), (COIN // 2, 3), (COIN, 6),
          (10 * COIN, 12), (100 * COIN, 24))
 PREVAULT = ("aa" * 32, 0)
+
+
+class IntSubclass(int):
+    """An int to isinstance, but not to type()."""
+
+
 BAD_AMOUNTS = (0, -1, True, False, 1.0, 0.5, -0.5, float(COIN), float("nan"),
-               str(COIN), "", None)
-BAD_CONFS = (0, -1, True, False, 1.0, 6.0, 2.5, -0.5, float("inf"), "6", "")
+               str(COIN), "", None, IntSubclass(COIN))
+BAD_CONFS = (0, -1, True, False, 1.0, 6.0, 2.5, -0.5, float("inf"), "6", "",
+             IntSubclass(6))
 PASS = FAIL = 0
 
 
@@ -420,19 +430,56 @@ def respond_cases(cli, work):
               and not big_rec.get("disbursing")
               and "5 of the 6 " in str(big_rec.get("waiting")), str(big_rec))
 
-    rc, said, paid, _ = respond_refused(cli, work)
-    check("a configured 1 is under every floor and stops the responder",
-          rc == 2 and not paid and "floor is 2" in said, f"{rc} {said}")
+    # A take whose amount has no floor is set aside, and a valid one in the
+    # same pass is still paid, whichever the responder meets first.
+    for bad in (0, -1):
+        for bad_first in (True, False):
+            good = Party(20_000)
+            broken = Party(bad, lsec=good.lsec, prevault=("bb" * 32, 1))
+            loans = [(broken, 1000), (good, 1000)]
+            rc, said, paid, recs = respond_all(
+                loans if bad_first else loans[::-1], 2)
+            bad_rec, good_rec = ((recs["t1"], recs["t2"]) if bad_first
+                                 else (recs["t2"], recs["t1"]))
+            check(f"a take of {bad!r} satoshis, met "
+                  f"{'first' if bad_first else 'last'}: only the valid one "
+                  f"is paid, once", rc == 0 and paid == [20_000]
+                  and good_rec.get("disbursement_txid") == "ef" * 32
+                  and "disburse pass failed" not in said,
+                  f"{rc} {paid} {said}")
+            check("  the bad one records why, and no payment",
+                  f"{bad!r} is not an amount" in str(bad_rec.get("waiting"))
+                  and not bad_rec.get("disbursing")
+                  and not bad_rec.get("disbursement_txid"), str(bad_rec))
+
+    config_cases(cli, work)
 
 
-def respond_refused(cli, work):
-    cfg = os.path.join(work, "low.json")
-    with open(cfg, "w") as f:
-        json.dump({"lender_key": os.path.join(work, "lender.key"),
-                   "disburse_conf": 1}, f)
-    with stubbed(cli, None, None) as paid:
-        rc, said = run(cli, "btc-respond", "--config", cfg)
-    return rc, said, paid, None
+def config_cases(cli, work):
+    cfg = os.path.join(work, "conf.json")
+
+    def configure(**kw):
+        with open(cfg, "w") as f:
+            json.dump({"lender_key": os.path.join(work, "lender.key"), **kw},
+                      f)
+
+    for bad in ("6", "2", "", 2.0, 2.5, True, "abc", [], 1):
+        configure(disburse_conf=bad)
+        for flag in ((), ("--disburse-conf", "6")):
+            with stubbed(cli, None, None) as paid:
+                rc, said = run(cli, "btc-respond", "--config", cfg, *flag)
+            check(f"a configured {bad!r} {' '.join(flag)} stops the responder "
+                  f"at startup", rc == 2 and not paid
+                  and f"disburse_conf is {bad!r};" in said
+                  and "floor is 2" in said, f"{rc} {said}")
+    for kw, want in (({"disburse_conf": 2}, 2), ({"disburse_conf": 6}, 6),
+                     ({}, 2), ({"disburse_conf": None}, 2)):
+        configure(**kw)
+        for flag, got in ((None, want), (7, 7)):
+            args = argparse.Namespace(config=cfg, disburse_conf=flag)
+            cli._btc_cfg(args)
+            check(f"a configuration of {kw} with a flag of {flag} asks for "
+                  f"{got}", args.disburse_conf == got, str(args))
 
 
 def main():

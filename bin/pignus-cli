@@ -2746,12 +2746,18 @@ def _btc_cfg(args):
     for dest, value in RESPONDER_DEFAULTS.items():
         if getattr(args, dest, None) is None and hasattr(args, dest):
             setattr(args, dest, value)
-    conf = getattr(args, "disburse_conf", None)
-    if conf is not None and int(conf) < MIN_ANCHOR_DEPTH:
-        refuse(f"disburse_conf is {conf}; the floor is {MIN_ANCHOR_DEPTH}. A "
-               f"principal paid against fewer Bitcoin confirmations than that "
-               f"is paid against a funding the borrower can replace the "
-               f"moment one block is orphaned.")
+    # The file's own value as well as the one in force: an empty string is
+    # skipped above, and a value the payment would refuse must stop the
+    # responder here, before it signs a release it could never pay for.
+    for conf in (cfg.get("disburse_conf"),
+                 getattr(args, "disburse_conf", None)):
+        if conf is not None and (type(conf) is not int
+                                 or conf < MIN_ANCHOR_DEPTH):
+            refuse(f"disburse_conf is {conf!r}; it must be a whole number, "
+                   f"and the floor is {MIN_ANCHOR_DEPTH}. A principal paid "
+                   f"against fewer Bitcoin confirmations than that is paid "
+                   f"against a funding the borrower can replace the moment "
+                   f"one block is orphaned.")
     for prefix, block in (("rpc", cfg.get("rpc") or {}),
                           ("btc_rpc", cfg.get("btc_rpc") or {})):
         for field in ("url", "user", "password", "cookie", "wallet"):
@@ -5715,8 +5721,15 @@ def cmd_btc_respond(args):
             # `disburse_conf` covers every loan this key has, so it is a
             # minimum and not an override: a loan big enough to need more
             # waits for its own floor.
-            ok, why = collateral_disbursable(btc_node, loan, pv_txid, pv_vout,
-                                             min_conf=args.disburse_conf)
+            try:
+                ok, why = collateral_disbursable(btc_node, loan, pv_txid,
+                                                 pv_vout,
+                                                 min_conf=args.disburse_conf)
+            except ValueError as e:
+                if have.get("waiting") != str(e):
+                    state.set(tk["take_id"], waiting=str(e))
+                    print(f"take {tk['take_id']}: {e}", file=sys.stderr)
+                continue
             if not ok:
                 # Say why, once, rather than skipping in silence: an operator
                 # watching a loan that will not move needs to know whether they
