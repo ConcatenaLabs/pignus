@@ -661,7 +661,19 @@ class VaultWatcher:
 
     def _offer_spent(self, o, tx, k, witness, height):
         """An offer's coin moved. Name the spend, and follow the remainder."""
-        if o.status != "open":
+        if o.status == "ghost" and height > 0:
+            # A block spends the coin, so the funding is in the chain after
+            # all: mined again and taken between two polls, or written off in
+            # error. The book hears that first, then what the spend was.
+            o.status = "open"
+            self.events.append({
+                "offer_id": o.offer_id, "kind": "open", "txid": "",
+                "height": 0, "input_index": -1,
+                "outpoint": f"{o.txid}:{o.vout}",
+                "funded_value": str(o.value),
+                "note": "a transaction in a block spends this offer's coin"})
+        # A delisted offer's coin can still be taken or withdrawn.
+        if o.status not in ("open", "delisted"):
             return
         # Where the coin was before this transaction, so a reorg that takes the
         # block away can put the offer back on the shelf it came off.
@@ -670,7 +682,7 @@ class VaultWatcher:
                           # How buried the coin was BEFORE the move. Undoing a
                           # provisional move restores this, because zeroing it
                           # made the offer look never-buried, and a never-
-                          # buried offer only ever checks the mempool -- so a
+                          # buried offer only ever checked the mempool -- so a
                           # take that replaced the provisional one and was
                           # MINED was never looked for, and the offer was
                           # called a ghost with its real remainder on chain.
@@ -695,6 +707,10 @@ class VaultWatcher:
                 o.txid, o.vout = tx["txid"], 2 * k + 1
                 o.value = _atoms(rem["value"])
                 o.confirmations = 0
+                # Nothing has been walked for the remainder yet. Its spend is
+                # in a LATER block than the take, which is exactly the range a
+                # height carried over from the old coin would skip.
+                o.scanned_back_to = 0
                 self._by_offer[(o.txid, o.vout)] = o.offer_id
                 ev["remainder"] = {"txid": o.txid, "vout": o.vout,
                                    "value": o.value}
@@ -801,27 +817,34 @@ class VaultWatcher:
                 return
         # Spent, and the forward scan did not see it: look for the spender in
         # the mempool, then a bounded way back, before giving up on it. An offer
-        # this watcher saw unburied skips the walk for the same reason a vault
-        # does -- a coin that was never in a block was not spent in one.
+        # last seen unburied is searched too: its funding can be mined and taken
+        # before this watcher counts `min_depth` blocks on it. Nothing can spend
+        # a coin below the block that made it, though, so that walk stops just
+        # under where the funding was last seen and costs a block or two.
         unburied = bool(o.last_seen_height) and o.confirmations < self.min_depth
-        found = (self._mempool_spender(o.txid, o.vout) if unburied
-                 else self._spender(o, tip))
+        since = o.last_seen_height - o.confirmations - 1 if unburied else 0
+        found = self._spender(o, tip, since)
         if found is not None:
             tx, k, height = found
             self._offer_spent(o, tx, k, tx["vin"][k].get("txinwitness") or [],
                               height)
             return
-        if not unburied and not self._search_exhausted(o, tip):
+        if not self._search_exhausted(o, tip, since):
             return          # the walk has further to go; ask again next poll
         # ...and never while the FORWARD scan is behind. One failed getblock
-        # leaves `scanned_height` short of the tip, and an unburied offer skips
-        # the backward walk entirely -- so a take in a block the scan has not
-        # reached looks like an offer that was never spent by anyone, and the
-        # next line calls it a ghost. A ghost is terminal and `--rescan-from`
-        # does not undo one: a lender's principal would be delisted for good
-        # over a single RPC hiccup. Coming back next poll costs nothing.
-        if self.scanned_height is not None and int(self.scanned_height) < tip:
-            return
+        # leaves `scanned_height` short of the tip, and a block mined since
+        # this poll read `tip` is above everything searched here, while the
+        # `gettxout` that found the coin gone already counts it. Either way the
+        # take may be in a block nobody has read, and calling that a ghost
+        # delists a lender's principal over a take. Coming back next poll costs
+        # nothing.
+        if self.scanned_height is not None:
+            try:
+                now = int(self.node.getblockcount())
+            except RpcFailure:
+                return
+            if int(self.scanned_height) < max(tip, now):
+                return
         # No coin and no spender anywhere we can reach. If the offer never
         # buried, a Bitcoin-driven reorg undid its funding -- the same first
         # principle the vault side calls GHOST, and a ghost can come back. If it
@@ -838,12 +861,17 @@ class VaultWatcher:
 
     # --------------------------------------------------------- finding spends
 
-    def _search_exhausted(self, item, tip):
+    def _walk_floor(self, tip, since=0):
+        """The lowest height a backward walk reads: `rescan_depth` blocks back,
+        or `since` when the caller knows the spend cannot be below it."""
+        return max(1, tip - self.rescan_depth + 1, since)
+
+    def _search_exhausted(self, item, tip, since=0):
         """The backward walk for this outpoint has been as far as it goes."""
-        floor = max(1, tip - self.rescan_depth + 1)
+        floor = self._walk_floor(tip, since)
         return bool(item.scanned_back_to) and item.scanned_back_to <= floor
 
-    def _spender(self, item, tip):
+    def _spender(self, item, tip, since=0):
         """Whatever spent an item's outpoint: (tx, input index, height), or None.
 
         The mempool first, then blocks the forward scan never covered, walking
@@ -853,21 +881,21 @@ class VaultWatcher:
         hit = self._mempool_spender(item.txid, item.vout)
         if hit is not None:
             return hit
-        if self._search_exhausted(item, tip):
+        if self._search_exhausted(item, tip, since):
             return None
         found, walked_to = self._walk_back(item.txid, item.vout, tip,
-                                           item.scanned_back_to)
+                                           item.scanned_back_to, since)
         item.scanned_back_to = walked_to
         return found
 
-    def _walk_back(self, txid, vout, tip, back_to):
+    def _walk_back(self, txid, vout, tip, back_to, since=0):
         """Look for a spender below where this outpoint has already been walked.
 
         Returns (found, walked_to). `walked_to` is the lowest height now
         covered; reaching the floor is how a caller tells a finished search from
         one that merely ran out of budget for this poll.
         """
-        floor = max(1, tip - self.rescan_depth + 1)
+        floor = self._walk_floor(tip, since)
         hi = min(tip, (back_to or tip + 1) - 1)
         for h in range(hi, floor - 1, -1):
             block = self._block(h)

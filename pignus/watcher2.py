@@ -174,6 +174,11 @@ class Chain:
             return None
         return ("block", height, b["hash"])
 
+    def behind(self):
+        """Has a block arrived since this poll read the tip? Such a block is
+        above every height searched here, so what it holds looks gone."""
+        return self.node.getblockcount() > self.tip
+
     def block(self, height):
         if height not in self._blocks:
             bh = self.node.getblockhash(height)
@@ -322,6 +327,11 @@ class V2Watcher:
                 if len(line) == 1 and isinstance(rec.get("opening"), dict):
                     rec["opening"]["where"] = dict(place)
                 break
+            if chain.behind():
+                # A funding and its take can both be in a block this poll has
+                # not read, which is not a funding undone. The next poll reads
+                # it.
+                return opened
             gone = line.pop()
             if gone.get("event") == "take":
                 rec["taken"] = max(0, int(rec.get("taken", 0)) - 1)

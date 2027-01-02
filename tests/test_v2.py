@@ -593,6 +593,38 @@ def watcher_cases(t):
         check("and recovers from ghost to open when mined 30 blocks before a poll",
               got_off2["status"] == "open" and got_off2["coin"]["confirmed"] is True,
               json.dumps(got_off2)[:300])
+
+        # A mempool-registered offer whose funding and take are both mined
+        # after the poll read the tip: neither is gone, only not read yet.
+        offer3 = V2.V2Offer(t.with_borrower(), 2_000_000, 2_100_000, 1_000_000, 1_795_000_002)
+        ospk3 = offer3.script_pubkey()
+        off_tx3 = {"txid": "5a" * 32, "locktime": 0, "vin": [{"txid": "59" * 32, "vout": 0}],
+                   "vout": [vout(0, ospk3, t.debt_asset, 2_000_000)]}
+        vspk3 = V2.vault_spk(offer3.terms.with_borrower(hash_hex=bh), offer3.debt, tlock)
+        take_tx3 = {"txid": "5b" * 32, "locktime": tlock,
+                    "vin": [{"txid": off_tx3["txid"], "vout": 0, "txinwitness": [twit, "00", "00", "00"]}],
+                    "vout": [vout(0, vspk3, t.collateral_asset, 1_000_000)]}
+        node.mempool[off_tx3["txid"]] = off_tx3
+        oid3 = book.put_offer_v2(offer3, V2.Coin(off_tx3["txid"], 0, 2_000_000, t.debt_asset, ospk3),
+                                 {"in": "mempool", "height": None, "blockhash": None})["offer_id"]
+        w.poll()
+        read_tip = node.getblockcount
+
+        def blocks_arrive():
+            node.getblockcount = read_tip
+            tip = read_tip()
+            node.mine([off_tx3])
+            node.mine([take_tx3])
+            return tip
+        node.getblockcount = blocks_arrive
+        w.poll()
+        check("an offer funded and taken in blocks that arrive mid-poll is not a ghost",
+              book.get_v2("offers", oid3)["status"] == "open",
+              json.dumps(book.get_v2("offers", oid3))[:300])
+        w.poll()
+        check("and the next poll reads it as taken",
+              book.get_v2("offers", oid3)["status"] == "taken",
+              json.dumps(book.get_v2("offers", oid3))[:300])
     finally:
         import shutil
         shutil.rmtree(d, ignore_errors=True)

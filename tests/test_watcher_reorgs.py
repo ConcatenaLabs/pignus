@@ -280,12 +280,78 @@ def test_replaced_take_is_followed():
           "ghost" not in [e["kind"] for e in w.drain_events()])
 
 
+def unburied_offer():
+    """An offer whose funding is in the tip block, seen there by one poll."""
+    node = chain(90)
+    node.add_block([tx("OFF", [("X", 0)])])                  # 91
+    w = VaultWatcher(node, min_depth=2)
+    o = offer_on(w, node, 100000000)
+    o.confirmations = 0
+    w.poll()
+    return node, w, o
+
+
+def full_take():
+    return tx("TAKE1", [("OFF", 0)],
+              outs=[{"value": "1.0", "asset": "asset",
+                     "scriptPubKey": {"hex": "60"}}],
+              witness=("aa", "PROG", "TAKE", "cb"))
+
+
+def test_unburied_offer_taken_mid_poll():
+    print("an unburied offer taken in a block that arrives mid-poll")
+    node, w, o = unburied_offer()
+    check("the offer is seen at one confirmation",
+          o.status == "open" and o.confirmations == 1,
+          f"{o.status} {o.confirmations}")
+    # The poll reads the tip, then the block lands: the coin is gone from
+    # gettxout, and its take is above every block this poll scans or walks.
+    node.after_getblockcount = lambda: node.add_block([full_take()])
+    w.poll()
+    check("the poll that cannot see the take leaves the offer alone",
+          o.status == "open", o.status)
+    w.poll()
+    check("and the next one reads it",
+          o.status == "taken"
+          and [e["kind"] for e in w.drain_events()] == ["taken"], o.status)
+
+
+def test_ghost_mined_again_and_taken_between_polls():
+    print("a ghost whose funding is mined again and taken between two polls")
+    node, w, o = unburied_offer()
+    node.reorg(91, [[], []])
+    w.poll()
+    check("the reorged funding is a ghost", o.status == "ghost", o.status)
+    w.drain_events()
+    node.add_block([tx("OFF", [("X", 0)])])
+    node.add_block([full_take()])
+    w.poll()
+    check("the take in a block marks it taken", o.status == "taken", o.status)
+    check("and the book hears it was open before it was taken",
+          [e["kind"] for e in w.drain_events()] == ["open", "taken"])
+
+
+def test_delisted_offer_taken():
+    print("a delisted offer, re-tracked after a restart, is taken in a block")
+    node, w, o = unburied_offer()
+    o.status = "delisted"
+    node.add_block([full_take()])
+    for _ in range(3):
+        w.poll()
+    check("it is taken, not a ghost", o.status == "taken", o.status)
+    check("and the event that registers the loan is sent once",
+          [e["kind"] for e in w.drain_events()] == ["taken"])
+
+
 def main():
     for fn in (test_close_reorged_below_the_restart_tip,
                test_rpc_failure_during_the_descent,
                test_full_take_seen_in_the_mempool_then_dropped,
                test_funding_block_recorded_across_a_mid_poll_block,
-               test_replaced_take_is_followed):
+               test_replaced_take_is_followed,
+               test_unburied_offer_taken_mid_poll,
+               test_ghost_mined_again_and_taken_between_polls,
+               test_delisted_offer_taken):
         fn()
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
