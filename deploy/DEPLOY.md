@@ -900,7 +900,7 @@ key, and never delete it while a loan is open.
 | `state` | `<lender_key>.state.json` | what this responder has already done, written *before* each send |
 | `book` | `$PIGNUS_BOOK`, else `http://127.0.0.1:8741` | the relay it reads takes from and reports to |
 | `interval` | 5 | seconds between passes over the queue |
-| `disburse_conf` | 2 | Bitcoin confirmations on the borrower's collateral before the principal is paid. Two is the shortest depth that survives an ordinary one-block reorg, the same reasoning every other cross-chain step here applies |
+| `disburse_conf` | 2 | Bitcoin confirmations on the borrower's collateral before the principal is paid, as a minimum across every loan. Two is the shortest depth that survives an ordinary one-block reorg, the same reasoning every other cross-chain step here applies, and less is refused. A larger loan waits for its own floor whatever this says: 3 from 0.1 BTC of collateral, 6 from 1 BTC, 12 from 10 BTC, 24 from 100 BTC |
 | `claim_depth` | 6 | confirmations on the borrower's claim of that principal before their collateral is moved into the loan |
 | `scan_interval` | 300 | seconds between chain scans for a repayment whose borrower never said where it landed |
 | `fee_asset` | the debt asset | which asset pays the Sequentia-side fees. Any asset the node publishes a rate for; there is no privileged fee coin |
@@ -908,7 +908,12 @@ key, and never delete it while a loan is open.
 | `btc_rpc` | — | the Bitcoin node: `url` and one of `cookie` or `user`/`password`; it never spends, so the example's empty `wallet` is ignored. Without it the commands fall back to `http://127.0.0.1:8332`, which is mainnet's port; the example's `48332` is testnet4 |
 
 `disburse_conf` and `claim_depth` are the lender's exposure to a reorg on the
-other chain, which is why they are configuration rather than constants.
+other chain, which is why they are configuration rather than constants. The
+floors by loan size are constants (`DISBURSE_DEPTH_TIERS` in
+`pignus/btc_collateral.py`), because a lender can always wait longer and a
+principal paid too early cannot be taken back. They measure one loan at a time:
+a key with many lots open should set `disburse_conf` to what all of them
+together would need.
 
 Where a loan stands, on both chains at once and from either side, from the
 ticket file that names it:

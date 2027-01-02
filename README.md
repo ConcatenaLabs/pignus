@@ -620,6 +620,28 @@ has opened the principal, which is what publishes the secret `btc-upgrade`
 needs. Every step before `btc-originate` commits nothing at all. `btc-check`
 names the next move at each stage, so the sequence need not be memorised.
 
+`btc-disburse` waits for the collateral to be buried in proportion to what is
+lent against it. The principal stays payable once it is sent, so a borrower who
+reorganizes Bitcoin deeper than the pre-vault and double-spends it keeps the
+collateral and opens the principal too:
+
+| collateral (`btc_amount`) | least Bitcoin confirmations |
+|---|---|
+| under 0.1 BTC | 2 |
+| from 0.1 BTC | 3 |
+| from 1 BTC | 6 |
+| from 10 BTC | 12 |
+| from 100 BTC | 24 |
+
+An amount exactly on a threshold takes the deeper number. `--disburse-conf`
+asks for more; a number under the floor is refused, and `--force` does not lift
+it. Leave room for the wait when choosing the deadlines: 24 blocks is about four
+hours, and no principal is paid within two hours of `d_refund`. Each loan is
+measured alone, so a lender with several lots open to what may be one borrower
+should ask for the depth their sum would need. The floors make the loss
+expensive, not impossible: nothing in the principal's own output yet checks
+that the collateral is still there when the borrower opens it.
+
 `btc-claim-principal` tells the book where the principal was claimed; give
 `btc-repay` a `--borrower-key` and it does the same for the repayment. Nothing
 depends on it -- the
@@ -753,7 +775,7 @@ key.
 |---|---|
 | `--config` | the JSON holding the key, both nodes' credentials and the state file; `deploy/responder.example.json` names every key |
 | `--watch` / `--interval` | keep running, and how many seconds between passes (default 5) |
-| `--disburse-conf` | Bitcoin confirmations required on the collateral before a principal is paid (default 2, which is also the floor: the shortest depth that survives an ordinary one-block reorg, which is what every other cross-chain step here waits for) |
+| `--disburse-conf` | Bitcoin confirmations required on the collateral before a principal is paid, as a minimum across every loan (default 2, and never less: the shortest depth that survives an ordinary one-block reorg). A loan whose size needs more waits for its own floor whatever this says; the table beside `btc-disburse` above lists them |
 | `--claim-depth` | Sequentia confirmations required on a borrower's claim before their collateral is moved into the vault (default 6) -- and, whatever this says, the Bitcoin block that claim is anchored to must be two deep, so the effective wait is the longer of the two |
 | `--scan-interval` | seconds between chain scans for a repayment whose borrower never said where it landed (default 300) |
 | `--fee-asset` | what the Sequentia legs pay their fee in (default: the debt asset) |
@@ -1327,6 +1349,8 @@ tests/test_format_web.mjs          the amounts the page shows, exactly
 tests/test_alerts_web.mjs          what needs a person, per seat and per moment
 tests/test_spend_depth.py          a cached spend's depth, and a reorg under it
 tests/test_offer_expiry.py         a cross-chain offer's own end
+tests/test_disburse_depth.py       how deep the collateral must be before a
+                                   principal is paid, by loan size
 tests/test_arith_parity.py         the same arithmetic, addresses and refusals
                                    in both languages, over a sweep
 tests/test_v2.py                   version 2: the vendored templates and their

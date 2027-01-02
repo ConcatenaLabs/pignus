@@ -80,6 +80,7 @@ run "browser: version 2 vs vectors"   node tests/test_v2_web.mjs
 run "browser: the wallet connectors as vendored" node tests/test_vendor_web.mjs
 run "a cached spend's depth, and a reorg under it" python3 tests/test_spend_depth.py
 run "a cross-chain offer's own end"   python3 tests/test_offer_expiry.py
+run "how deep collateral is before a principal is paid" python3 tests/test_disburse_depth.py
 run "BTC relay: what it may be believed about" python3 tests/test_btc_relay_auth.py
 run "BTC relay + lender responder"     python3 tests/test_btc_relay.py
 run "BTC seizure: what it is judged on, and what the book may say" python3 tests/test_btc_seize_guards.py
