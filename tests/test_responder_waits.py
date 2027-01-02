@@ -12,9 +12,12 @@ hours, so a wait must go when what it waited for has happened.
      wait stays and the secret is still owed: it never expires, because the
      collateral is in the vault and the secret is what releases it.
   2. `anchor:*` is the same wait before the loan starts, and starting ends it.
-  3. A state file that already holds such a wait is repaired when the
-     responder starts, and no other wait is touched.
-  4. A funding that never confirms is not paid, and its wait ends when the
+  3. A step ends its own wait and no other: a refund recovered while the start
+     of the loan waits on `anchor:shallow` leaves that wait and its age alone.
+  4. A state file that already holds a finished wait is repaired when the
+     responder starts, and no other wait is touched. A step counts as finished
+     only on a well-formed record of it.
+  5. A funding that never confirms is not paid, and its wait ends when the
      principal's refund height passes.
 
 Offline: both nodes and the book are stand-ins.
@@ -202,6 +205,50 @@ def upgrade_cases(cli, work):
           f"{rc} {said}")
 
 
+def scope_cases(cli, work):
+    print("\n== a step ends its own wait, and no other ==")
+    old = int(time.time()) - 205 * 3600
+    txid = "ab" * 32
+    steps = {"disbursement_txid": txid, "upgrade_txid": txid,
+             "claim_txid": txid, "secret_published": True,
+             "principal_refunded": True}
+    for waiting, owner in (
+            ("lots", "disbursement_txid"),
+            ("wallet: cannot fund it", "disbursement_txid"),
+            ("anchor:shallow", "upgrade_txid"),
+            ("claim-outpoint", "claim_txid"), ("margin", "claim_txid"),
+            ("publish:shallow", "secret_published")):
+        for step, value in steps.items():
+            state = cli._ResponderState(None)
+            state.data["t1"] = {"waiting": waiting, "waiting_since": old,
+                                "last_error": "x", "last_error_at": old}
+            rec = state.set("t1", **{step: value})
+            left = (rec.get("waiting"), rec.get("waiting_since"))
+            ends = step == owner
+            check(f"{step} {'ends' if ends else 'keeps'} `{waiting}`, and "
+                  f"clears the failure",
+                  left == ((None, None) if ends else (waiting, old))
+                  and rec["last_error"] is None
+                  and "last_error_at" not in rec, str(rec))
+    state.data["t1"] = {"waiting": "margin", "waiting_since": old,
+                        "last_error": "x", "last_error_at": old}
+    rec = state.set("t1", claim_txid=None)
+    check("a claim a reorg undid is no step done: nothing is cleared",
+          (rec["waiting"], rec["waiting_since"], rec["last_error"],
+           rec["last_error_at"]) == ("margin", old, "x", old), str(rec))
+
+    # The same through a whole pass: a refund was in flight, and the spend of
+    # the principal it finds is the borrower's own claim, still shallow.
+    r = Responder(cli, work, disbursement_txid=DISBURSED, disbursement_vout=0,
+                  disbursed_reported=True, waiting="anchor:shallow",
+                  waiting_since=old, refunding={"txid": DISBURSED, "vout": 0})
+    rec, _ = r.respond(depth=5, tip=int(r.p.loan.d_refund) + 1)
+    check("a recovered refund leaves `anchor:shallow` and its age alone",
+          rec.get("principal_refunded") and not rec.get("refunding")
+          and rec.get("waiting") == "anchor:shallow"
+          and rec.get("waiting_since") == old, str(rec))
+
+
 def repair_cases(cli, work):
     print("\n== a state file that already holds a finished wait ==")
     old = int(time.time()) - 205 * 3600
@@ -229,6 +276,17 @@ def repair_cases(cli, work):
         got = start(waiting, **rec)
         check(f"{what} keeps its wait and its clock",
               got == (4, waiting, old, 4), str(got))
+    for waiting, rec in (
+            ("publish:shallow", dict(CLAIMED, secret_published="false")),
+            ("publish:shallow", dict(CLAIMED, secret_published=1)),
+            ("anchor:shallow", dict(LIVE, upgrade_txid=True)),
+            ("anchor:shallow", dict(LIVE, upgrade_txid="invalid")),
+            ("anchor:shallow", dict(LIVE, upgrade_txid="zz" * 32))):
+        field = ("secret_published" if waiting.startswith("publish:")
+                 else "upgrade_txid")
+        got = start(waiting, **rec)
+        check(f"{field} {rec[field]!r} is no record of the step: the wait and "
+              f"its clock stay", got == (4, waiting, old, 4), str(got))
 
 
 def funding_cases(cli, work):
@@ -256,6 +314,7 @@ def main():
     try:
         publish_cases(cli, work)
         upgrade_cases(cli, work)
+        scope_cases(cli, work)
         repair_cases(cli, work)
         funding_cases(cli, work)
     finally:

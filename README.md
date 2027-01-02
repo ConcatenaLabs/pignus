@@ -805,9 +805,12 @@ running one; it exits 4 when something needs attention. Most reasons clear
 within a block or two. A take that has waited on one reason for longer than
 `--waiting-hours` (default 6) is reported as needing attention, because a
 borrower's collateral is committed behind it. Every wait and every recorded
-failure carries the time it began, and a step that succeeds clears the wait and
-the failure recorded before it, so an old one is never shown as current beside
-a take that has since recovered. `btc-responder-clear` is the one recovery a
+failure carries the time it began. Five steps clear the failure recorded before
+them and the wait for that step, if there is one: paying the principal, starting
+the loan, claiming the repayment, publishing the secret, and taking back an
+unclaimed principal. Smaller steps on the way, such as reserving a payment hash,
+do not clear a failure, and a wait for a different step stays, with its age.
+`btc-responder-clear` is the one recovery a
 responder cannot make for itself: telling it that a send it recorded as
 in-flight never went out. `btc-responder-clear --take <id>`, given node
 credentials, checks the chain first and refuses without them unless
