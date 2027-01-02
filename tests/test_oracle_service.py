@@ -1353,9 +1353,10 @@ def seize_repaid_loan_checks(work):
 def main():
     # Every temp directory made here lands in this one, so anything left in it
     # at the end is a leak, and another run on the same machine is not.
+    prev_tempdir = tempfile.tempdir
     root = tempfile.mkdtemp(prefix="pignus-oracle-")
-    tempfile.tempdir = root
     try:
+        tempfile.tempdir = root
         work = tempfile.mkdtemp(prefix="pignus-oracle-")
         try:
             if service_checks(work):
@@ -1367,10 +1368,13 @@ def main():
         test_documented_configs_start()
         test_seize_refuses_repaid_loan()
         test_frozen_feed()
-        left = os.listdir(root)
-        check("no test left a temp directory behind", not left, str(left))
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        tempfile.tempdir = prev_tempdir
+        try:
+            left = os.listdir(root)
+            check("no test left a temp directory behind", not left, str(left))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
     print(f"\n{PASS} checks passed, {FAIL} failed")
     return 1 if FAIL else 0
 
