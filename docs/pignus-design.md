@@ -881,8 +881,13 @@ start when it cannot reach the Sequentia wallet its configuration names or
 without RPC to both chains, will not sign a release that wallet could not pay
 or one past the offer's lot count, and judges the loan's deadlines against
 both tips before every step that commits it. Bitcoin confirmations on the
-collateral before a principal is paid (`--disburse-conf`) have a floor of
-two, the shortest depth that survives a one-block reorg. Every refusal is
+collateral before a principal is paid (`--disburse-conf`) have a floor that
+grows with the loan: two below 0.1 BTC of collateral, the shortest depth that
+survives a one-block reorg, then 3 from 0.1 BTC, 6 from 1 BTC, 12 from 10 BTC
+and 24 from 100 BTC. The floor is there because the principal stays payable
+after a reorg has removed the collateral it was paid against, and it reduces
+that risk without removing it: the output the borrower opens does not itself
+check the pre-vault payment. Every refusal is
 recorded on the take as a dated wait, where `btc-responder-status` and the
 timer see it, rather than as a journal line; a wait on a take the relay has
 since ended is cleared, so a routine refusal is not a standing alarm. That

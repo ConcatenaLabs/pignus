@@ -1834,6 +1834,44 @@ def height_at_time(node, when):
 MIN_ANCHOR_DEPTH = 2
 
 
+# How deep the borrower's collateral must be on Bitcoin before a principal is
+# paid against it, by the size of the loan: (from this many satoshis of
+# collateral, this many confirmations), smallest first. An amount exactly on a
+# threshold takes the deeper of the two.
+#
+# The principal stays payable once it is sent. A borrower who reorganizes
+# Bitcoin deeper than this and double-spends the pre-vault keeps the collateral
+# and opens the principal too, so the depth has to grow with what that is worth.
+# The size is read off the collateral because it is in satoshis, needs no price
+# from anybody, is fixed by the offer the lender signed, and is checked against
+# the coin itself before the depth is.
+#
+# These are a policy, not a proof: no number of confirmations makes a reorg
+# impossible, and each loan is measured alone, so a lender with many lots open
+# to one borrower has more at stake than any one of them says. They are FLOORS.
+# A lender may wait for more and never for less.
+DISBURSE_DEPTH_TIERS = (
+    (0, MIN_ANCHOR_DEPTH),          # under 0.1 BTC: one-block reorgs
+    (COIN // 10, 3),                # from 0.1 BTC
+    (COIN, 6),                      # from 1 BTC: about an hour
+    (10 * COIN, 12),                # from 10 BTC: about two hours
+    (100 * COIN, 24),               # from 100 BTC: about four hours
+)
+
+
+def disburse_depth_floor(btc_amount):
+    """The fewest Bitcoin confirmations a loan of `btc_amount` satoshis of
+    collateral may be disbursed against. Never falls as the amount rises.
+
+    Only a whole number of satoshis above zero has a floor. Anything else
+    raises ValueError instead of being rounded into a shallower tier."""
+    if type(btc_amount) is not int or btc_amount <= 0:
+        raise ValueError(f"{btc_amount!r} is not an amount of collateral: it "
+                         f"must be a whole number of satoshis above zero")
+    return max(depth for start, depth in DISBURSE_DEPTH_TIERS
+               if btc_amount >= start)
+
+
 class AnchorCheck(tuple):
     """(ok, sequentia_confirmations), and WHY it came out that way.
 
@@ -2107,15 +2145,40 @@ def collateral_committed(btc_node, loan, funding_txid, funding_vout,
     return state is True, why
 
 
-def funding_confirmed(btc_node, loan, funding_txid, funding_vout, min_conf=1):
+def collateral_disbursable(btc_node, loan, funding_txid, funding_vout,
+                           min_conf=None):
+    """May a principal be paid against THIS loan's collateral yet?
+
+    `collateral_committed`, at no less than the depth a loan this size needs
+    (`disburse_depth_floor`). `min_conf` asks for MORE than that; anything
+    under the floor is raised to it, so no caller can pay out early by passing
+    a small number. Every path that pays a principal asks this one: the plain
+    `collateral_committed` takes the caller's depth as given, which is right
+    for reporting on a loan and wrong for paying into one.
+
+    `min_conf` is None or a whole number above zero. Anything else raises
+    ValueError before the node is asked.
+    """
+    depth = disburse_depth_floor(loan.btc_amount)
+    if min_conf is not None:
+        if type(min_conf) is not int or min_conf <= 0:
+            raise ValueError(f"min_conf is {min_conf!r}: it must be a whole "
+                             f"number of confirmations above zero")
+        depth = max(depth, min_conf)
+    return collateral_committed(btc_node, loan, funding_txid, funding_vout,
+                                min_conf=depth)
+
+
+def funding_confirmed(btc_node, loan, funding_txid, funding_vout,
+                      min_conf=None):
     """Is the borrower's collateral committed deeply enough to disburse against?
 
     Takes the LOAN, because a confirmation count on an unidentified outpoint is
     not evidence of anything: a lender who disburses against one has given the
     principal away for nothing.
     """
-    ok, _ = collateral_committed(btc_node, loan, funding_txid, funding_vout,
-                                 min_conf=min_conf)
+    ok, _ = collateral_disbursable(btc_node, loan, funding_txid, funding_vout,
+                                   min_conf=min_conf)
     return ok
 
 

@@ -2687,11 +2687,22 @@ RESPONDER_DEFAULTS = {
     # ordinary one-block reorg, which is the same reasoning MIN_ANCHOR_DEPTH
     # applies to every other cross-chain step. A principal paid against one
     # confirmation is paid against a funding the borrower can replace the
-    # moment that block is orphaned.
+    # moment that block is orphaned. It is a minimum across every loan: one
+    # big enough to need more waits for `disburse_depth_floor` whatever this
+    # says.
     "disburse_conf": 2,
     "claim_depth": 6,
     "scan_interval": 300.0,
 }
+
+
+def _disburse_tiers_text():
+    """The depth floors by loan size, for a help text: read off the table so
+    the two cannot disagree."""
+    from pignus.btc_collateral import DISBURSE_DEPTH_TIERS    # noqa: PLC0415
+    (_, least), *rest = DISBURSE_DEPTH_TIERS
+    return f"{least} under {rest[0][0] / COIN:g} BTC, " + ", ".join(
+        f"{depth} from {start / COIN:g} BTC" for start, depth in rest)
 
 
 def _btc_cfg(args):
@@ -2735,12 +2746,18 @@ def _btc_cfg(args):
     for dest, value in RESPONDER_DEFAULTS.items():
         if getattr(args, dest, None) is None and hasattr(args, dest):
             setattr(args, dest, value)
-    conf = getattr(args, "disburse_conf", None)
-    if conf is not None and int(conf) < MIN_ANCHOR_DEPTH:
-        refuse(f"disburse_conf is {conf}; the floor is {MIN_ANCHOR_DEPTH}. A "
-               f"principal paid against fewer Bitcoin confirmations than that "
-               f"is paid against a funding the borrower can replace the "
-               f"moment one block is orphaned.")
+    # The file's own value as well as the one in force: an empty string is
+    # skipped above, and a value the payment would refuse must stop the
+    # responder here, before it signs a release it could never pay for.
+    for conf in (cfg.get("disburse_conf"),
+                 getattr(args, "disburse_conf", None)):
+        if conf is not None and (type(conf) is not int
+                                 or conf < MIN_ANCHOR_DEPTH):
+            refuse(f"disburse_conf is {conf!r}; it must be a whole number, "
+                   f"and the floor is {MIN_ANCHOR_DEPTH}. A principal paid "
+                   f"against fewer Bitcoin confirmations than that is paid "
+                   f"against a funding the borrower can replace the moment "
+                   f"one block is orphaned.")
     for prefix, block in (("rpc", cfg.get("rpc") or {}),
                           ("btc_rpc", cfg.get("btc_rpc") or {})):
         for field in ("url", "user", "password", "cookie", "wallet"):
@@ -3246,12 +3263,22 @@ def cmd_btc_disburse(args):
     running the command by hand has the ticket and the chain, and both are
     checked here.
     """
-    from pignus.btc_collateral import (collateral_committed, pay_disbursement,
-                                       check_upgrade_presig, loan_from_dict)
+    from pignus.btc_collateral import (collateral_disbursable, pay_disbursement,
+                                       check_upgrade_presig, loan_from_dict,
+                                       disburse_depth_floor)
     btc = btc_node_from(args)
     seq = node_from(args)
     tk = _ticket(args)
     loan = loan_from_dict(tk)
+    # Said before either chain is asked anything, and --force does not lift
+    # it: waiting for a few more blocks is always open to the lender.
+    floor = disburse_depth_floor(loan.btc_amount)
+    if args.disburse_conf is not None and args.disburse_conf < floor:
+        refuse(f"--disburse-conf is {args.disburse_conf}; the floor for a loan "
+               f"of {loan.btc_amount} satoshis is {floor}. A principal paid "
+               f"against fewer Bitcoin confirmations than that is lost if a "
+               f"deeper reorg removes the collateral. Leave the flag out to "
+               f"wait for {floor}, or ask for more.")
     if tk.get("disbursement_txid") and not args.force:
         refuse(
             f"this ticket already records a principal paid at "
@@ -3278,9 +3305,9 @@ def cmd_btc_disburse(args):
             f"{already[0]}:{already[1]}. This ticket does not record it -- it "
             f"is an older copy, or the payment was made from elsewhere. "
             f"Update the ticket rather than paying a second time.")
-    ok, why = collateral_committed(btc, loan, tk["prevault_txid"],
-                                   int(tk["prevault_vout"]),
-                                   min_conf=args.disburse_conf)
+    ok, why = collateral_disbursable(btc, loan, tk["prevault_txid"],
+                                     int(tk["prevault_vout"]),
+                                     min_conf=args.disburse_conf)
     if not ok:
         refuse(f"not disbursing: {why}")
     # The deadlines, against BOTH chains' tips now, as the responder checks
@@ -4894,7 +4921,7 @@ def cmd_btc_respond(args):
     from pignus.btc_collateral import (loan_from_dict, reclaim_tx,
                                        lender_release, timelocks_sane,
                                        check_upgrade_presig,
-                                       collateral_committed, pay_disbursement,
+                                       collateral_disbursable, pay_disbursement,
                                        preimage_from_spend, complete_upgrade,
                                        anchor_safe, claim_repayment,
                                        refund_disbursement, upgrade_tx,
@@ -5691,8 +5718,18 @@ def cmd_btc_respond(args):
                     state.set(tk["take_id"], waiting=str(e))
                     print(f"take {tk['take_id']}: {e}", file=sys.stderr)
                 continue
-            ok, why = collateral_committed(btc_node, loan, pv_txid, pv_vout,
-                                           min_conf=args.disburse_conf)
+            # `disburse_conf` covers every loan this key has, so it is a
+            # minimum and not an override: a loan big enough to need more
+            # waits for its own floor.
+            try:
+                ok, why = collateral_disbursable(btc_node, loan, pv_txid,
+                                                 pv_vout,
+                                                 min_conf=args.disburse_conf)
+            except ValueError as e:
+                if have.get("waiting") != str(e):
+                    state.set(tk["take_id"], waiting=str(e))
+                    print(f"take {tk['take_id']}: {e}", file=sys.stderr)
+                continue
             if not ok:
                 # Say why, once, rather than skipping in silence: an operator
                 # watching a loan that will not move needs to know whether they
@@ -6507,10 +6544,11 @@ def add_btc_commands(sub):
                        help="LENDER: pay the principal into the output the "
                             "borrower opens to start the loan")
     p.add_argument("ticket")
-    p.add_argument("--disburse-conf", type=int, default=2,
+    p.add_argument("--disburse-conf", type=int, default=None,
                    help="Bitcoin confirmations required on the collateral "
-                        "first (default 2: the shortest depth that survives "
-                        "an ordinary one-block reorg)")
+                        "first (default: the floor for a loan this size, "
+                        f"{_disburse_tiers_text()}). A number below that "
+                        "floor is refused, with or without --force")
     p.add_argument("--force", action="store_true",
                    help="pay even though this ticket, or the chain, already "
                         "shows a principal for this loan. A second one sits at "
@@ -6915,8 +6953,11 @@ def add_btc_commands(sub):
                    help="seconds between passes, with --watch (default "
                         f"{RESPONDER_DEFAULTS['interval']})")
     p.add_argument("--disburse-conf", type=int, default=None,
-                   help="Bitcoin confirmations required before disbursing "
-                        f"(default {RESPONDER_DEFAULTS['disburse_conf']})")
+                   help="Bitcoin confirmations required before disbursing, as "
+                        "a minimum across every loan (default "
+                        f"{RESPONDER_DEFAULTS['disburse_conf']}, and never "
+                        "less). A loan whose size needs more waits for that: "
+                        f"{_disburse_tiers_text()}")
     p.add_argument("--scan-interval", type=float, default=None,
                    help="seconds between chain scans for a repayment whose "
                         "borrower never said where it landed (default "
