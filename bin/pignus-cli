@@ -1638,6 +1638,11 @@ def dust_fold_for(rate):
 _HEX = set("0123456789abcdefABCDEF")
 
 
+def _is_txid(v):
+    """Whether `v` is a transaction id: a string of 64 hex characters."""
+    return isinstance(v, str) and len(v) == 64 and all(c in _HEX for c in v)
+
+
 def resolve_asset(node, label_or_hex):
     """An asset id, from a 64-hex id or from a label this node knows.
 
@@ -2820,6 +2825,7 @@ class _ResponderState:
         # responder had just recorded. Losing exactly that field is what this
         # file exists to prevent, and no report is worth the risk of it.
         if exclusive:
+            self._drop_finished_waits()
             self._date_old_waits()
             # Written now, empty, rather than at the first take. A status
             # command or a timer that reads this file before any take
@@ -2827,6 +2833,33 @@ class _ResponderState:
             # unreadable, every five minutes, on every fresh install.
             if path and not os.path.exists(path):
                 self._save()
+
+    def _drop_finished_waits(self):
+        """Clear a wait whose own step is already on record as done.
+
+        A state file from before a step cleared its wait still holds the depth
+        reason it passed through on the way, and no pass looks at a finished
+        step again. Only the two waits that say which step they belong to are
+        judged: any other reason on such a take may be about something else.
+
+        The record of the step is read strictly. This file can be edited or
+        restored by hand, and a wait dropped over a marker that only looks set
+        is a loan that is stuck and no longer says so.
+        """
+        changed = False
+        for rec in self.data.values():
+            if not isinstance(rec, dict):
+                continue
+            why = str(rec.get("waiting") or "")
+            if (why.startswith("anchor:")
+                    and _is_txid(rec.get("upgrade_txid"))) \
+                    or (why.startswith("publish:")
+                        and rec.get("secret_published") is True):
+                rec["waiting"] = None
+                rec.pop("waiting_since", None)
+                changed = True
+        if changed and self.path:
+            self._save()
 
     def _date_old_waits(self):
         """Give a wait that predates the stamp a date, once.
@@ -2954,8 +2987,39 @@ class _ResponderState:
         """
         return [(k, dict(v)) for k, v in self.data.items()]
 
+    @staticmethod
+    def _wait_step(why):
+        """The completion field whose recording ends the wait `why`.
+
+        The waits of the later steps have fixed names. Every other reason is
+        recorded on the way to paying the principal, and many of those are
+        free text, so they are known by not being one of the named ones.
+        Nothing waits on a refund, so no reason belongs to
+        `principal_refunded`.
+        """
+        if why.startswith("anchor:"):
+            return "upgrade_txid"
+        if why.startswith("publish:"):
+            return "secret_published"
+        if why in ("claim-outpoint", "margin"):
+            return "claim_txid"
+        return "disbursement_txid"
+
     def set(self, take_id, **fields):
         rec = dict(self.data.get(take_id, {}))
+        # A step that SUCCEEDED clears the last failure and ends the wait for
+        # it -- BEFORE the stamping below, so their dates go with them. A wait
+        # left standing here ages for ever: a settled loan then reads as a
+        # borrower's collateral stuck for days. But only its OWN wait: a
+        # refund recovered while the loan's start waits on `anchor:shallow`
+        # says nothing about that anchor, and clearing it would have the next
+        # pass record it again with its age back at zero.
+        if any(fields.get(k) for k in ("disbursement_txid", "upgrade_txid",
+                                       "claim_txid", "secret_published",
+                                       "principal_refunded")):
+            if fields.get(self._wait_step(str(rec.get("waiting") or ""))):
+                fields.setdefault("waiting", None)
+            fields.setdefault("last_error", None)
         # A wait gets a DATE, here rather than at each of the eleven places
         # one is recorded. Without it the state file says what a take is
         # waiting on and never how long, so the two cases an operator has to
@@ -2971,13 +3035,6 @@ class _ResponderState:
                 rec.pop("waiting_since", None)
             elif fields["waiting"] != rec.get("waiting"):
                 rec["waiting_since"] = int(time.time())
-        # A step that SUCCEEDED clears the last failure -- BEFORE the stamping
-        # below, so the date goes with it. These four are the only things this
-        # responder does, so recording one is the proof that whatever failed
-        # before is not what is happening now.
-        if any(fields.get(k) for k in ("disbursement_txid", "upgrade_txid",
-                                       "claim_txid", "principal_refunded")):
-            fields.setdefault("last_error", None)
         # `last_error` gets a date for the same reason a wait does. It was
         # written and never cleared, so an operator reading one had no way to
         # tell a failure from a minute ago from one sitting there since last
