@@ -805,9 +805,9 @@ running one; it exits 4 when something needs attention. Most reasons clear
 within a block or two. A take that has waited on one reason for longer than
 `--waiting-hours` (default 6) is reported as needing attention, because a
 borrower's collateral is committed behind it. Every wait and every recorded
-failure carries the time it began, and a step that succeeds clears the failure
-recorded before it, so an old error is never shown as current beside a take
-that has since recovered. `btc-responder-clear` is the one recovery a
+failure carries the time it began, and a step that succeeds clears the wait and
+the failure recorded before it, so an old one is never shown as current beside
+a take that has since recovered. `btc-responder-clear` is the one recovery a
 responder cannot make for itself: telling it that a send it recorded as
 in-flight never went out. `btc-responder-clear --take <id>`, given node
 credentials, checks the chain first and refuses without them unless
@@ -1351,6 +1351,8 @@ tests/test_spend_depth.py          a cached spend's depth, and a reorg under it
 tests/test_offer_expiry.py         a cross-chain offer's own end
 tests/test_disburse_depth.py       how deep the collateral must be before a
                                    principal is paid, by loan size
+tests/test_responder_waits.py      a responder's waits end: when the step is
+                                   done, and when a funding never confirms
 tests/test_arith_parity.py         the same arithmetic, addresses and refusals
                                    in both languages, over a sweep
 tests/test_v2.py                   version 2: the vendored templates and their

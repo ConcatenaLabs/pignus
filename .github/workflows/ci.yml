@@ -176,3 +176,4 @@ jobs:
           python3 tests/test_spend_depth.py
           python3 tests/test_offer_expiry.py
           python3 tests/test_disburse_depth.py
+          python3 tests/test_responder_waits.py
