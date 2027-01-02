@@ -4049,6 +4049,25 @@ def _btc_vault_exit(loan, witness):
     return None
 
 
+def _disbursement_exit(loan, witness):
+    """Which leaf of a loan's principal output a spend used: claim or refund.
+
+    The same reading as `_btc_vault_exit`: the leaf script is second from last
+    in a taproot script spend, and the output commits to it, so the branch is
+    whatever that script is. Returns None for a witness that names neither
+    leaf of THIS loan's output, which says nothing about who was paid.
+    """
+    _tap, leaves = loan.disbursement_tree()
+    try:
+        used = bytes.fromhex(witness[-2])
+    except (IndexError, TypeError, ValueError):
+        return None
+    for name, script in leaves.items():
+        if bytes(script) == used:
+            return name
+    return None
+
+
 def cmd_btc_check(args):
     """Where a loan stands, on both chains, and what each party can do next.
 
@@ -6015,13 +6034,34 @@ def cmd_btc_respond(args):
                                 tk.get("disbursement_vout", 0)))
             if have.get("refunding") and not have.get("principal_refunded"):
                 # A refund was broadcast and the answer was lost. The outpoint
-                # it spent is the handle: one outpoint has one spender, so
-                # reading the spend names the refund without ambiguity. Every
+                # it spent is the handle: one outpoint has one spender. Every
                 # lot of a multi-lot offer refunds the same principal, in the
                 # same asset, to the same address, so searching for the PAYMENT
                 # would find any of them; searching for the SPEND cannot.
+                #
+                # But the spender need not be the refund. The claim stays open
+                # after the refund's height, so the borrower can take the
+                # principal first, and recording that as a refund ends a loan
+                # on the book that has just begun. The leaf says which it was.
                 c = have["refunding"]
                 got = spend_witness(seq_node, c["txid"], int(c.get("vout", 0)))
+                leaf = _disbursement_exit(loan, got[1]) if got else None
+                if got and leaf == "claim":
+                    state.set(tk["take_id"], refunding=None)
+                    print(f"take {tk['take_id']}: the borrower claimed the "
+                          f"principal before the refund landed: {got[0]}. "
+                          f"Nothing was taken back; the loan starts once that "
+                          f"claim is buried.", file=sys.stderr)
+                    continue
+                if got and leaf != "refund":
+                    # `refunding` stays, so the next pass reads it again.
+                    why = (f"the principal's output was spent by {got[0]}, "
+                           f"through neither the claim nor the refund of this "
+                           f"loan; not recording a refund")
+                    if have.get("last_error") != why:
+                        state.set(tk["take_id"], last_error=why)
+                        print(f"take {tk['take_id']}: {why}", file=sys.stderr)
+                    continue
                 if got:
                     state.set(tk["take_id"], refunding=None,
                               principal_refunded=got[0])
