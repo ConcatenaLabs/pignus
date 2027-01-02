@@ -241,10 +241,11 @@ while its beacon is live on its node.
    `load_on_startup` true, so a restart of the node loads it again) and send
    it explicit coins of the fee asset, to its unconfidential address. A
    rotation pays from the wallet's largest such coin and returns the change as
-   one coin per beacon coin, so the coins grow smaller as rotations go by and
-   nothing gathers them again: fund the wallet with a little over twice what
-   its rotations will pay in fees. One rotation of two beacon coins is about
-   700 vB.
+   one coin, which pays for the next rotation. With more than one beacon coin it
+   also leaves a coin just above the dust threshold between each two of them,
+   about one percent of the fee each, which is not spent again: fund the wallet
+   with a few percent more than its rotations will pay in fees. One rotation of
+   two beacon coins is about 700 vB.
 3. Fund the beacon once:
    `pignus-oracle --config /root/sequentia/pignus-oracle.json --fund-beacon 2`
    issues the beacon asset with no reissuance token, as two one-atom coins at

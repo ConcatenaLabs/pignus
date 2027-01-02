@@ -966,6 +966,162 @@ def test_beacon_chain_incremental_load():
         AF.rotation_verify = orig_verify
 
 
+class _RotationNode:
+    """The node calls `BeaconChain.drive` makes, over a wallet of explicit fee
+    coins that each broadcast transaction spends from and pays change to."""
+
+    def __init__(self, codec, fee_asset, rate, coin_atoms):
+        self.m, self.fee_asset, self.rate = codec, fee_asset, rate
+        self.change_spk = "0014" + "c4" * 20
+        self.wallet = {("f0" * 32, 0): coin_atoms}
+        self.sent = []
+
+    def getfeeexchangerates(self):
+        return {self.fee_asset: self.rate}
+
+    def dumpassetlabels(self):
+        return {}
+
+    def getnetworkinfo(self):
+        return {"relayfee": "0.00000100"}
+
+    def listunspent(self, minconf):
+        return [{"txid": t, "vout": v, "asset": self.fee_asset, "spendable": True,
+                 "amount": f"{a // COIN}.{a % COIN:08d}"}
+                for (t, v), a in self.wallet.items()]
+
+    def getnewaddress(self, label, kind):
+        return "change"
+
+    def getaddressinfo(self, addr):
+        return {"address": addr, "scriptPubKey": self.change_spk}
+
+    def signrawtransactionwithwallet(self, raw):
+        tx = self.m.tx_from_hex(raw)
+        while len(tx.wit.vtxinwit) < len(tx.vin):
+            tx.wit.vtxinwit.append(self.m.CTxInWitness())
+        tx.wit.vtxinwit[-1].scriptWitness.stack = [b"\x30" * 71, b"\x02" * 33]
+        return {"hex": tx.serialize().hex(), "complete": False}
+
+    def testmempoolaccept(self, raws):
+        return [{"allowed": True}]
+
+    def sendrawtransaction(self, raw):
+        tx = self.m.tx_from_hex(raw)
+        tx.rehash()
+        for i in tx.vin:
+            self.wallet.pop((f"{i.prevout.hash:064x}", i.prevout.n), None)
+        for v, o in enumerate(tx.vout):
+            if o.scriptPubKey.hex() == self.change_spk:
+                self.wallet[(tx.hash, v)] = o.nValue.getAmount()
+        self.sent.append(tx)
+        return tx.hash
+
+
+def test_beacon_rotation_keeps_its_change_whole():
+    print("beacon rotation change")
+    from pignus import fees as F
+    from pignus.beacon import (BeaconChain, BeaconError, ROTATION_BASE_VSIZE,
+                               ROTATION_COIN_VSIZE, asset_field)
+    from pignus.sequentia_oracle import attestation as AF
+    from pignus.vault import _tf
+
+    m, _ = _tf()
+    sec = bytes.fromhex("11" * 32)
+    key = AF.xonly_pubkey(sec)
+    beacon_asset, fee_asset, rate = "be" * 32, "fe" * 32, COIN
+    steps = 12
+    records, prev = [], None
+    for e in range(steps + 1):
+        nonce = bytes([e + 1]) * 32
+        prog = AF.beacon_program(key, nonce)
+        sig = None if prev is None else AF.rotation_sign(sec, prev, prog)
+        records.append(json.loads(AF.beacon_record(
+            key, e, nonce, frm=prev, signature=sig, time=100 + e)))
+        prev = prog
+
+    dust = F.dust_atoms(rate)
+
+    def chain(n, fee_coin):
+        node = _RotationNode(m, fee_asset, rate, fee_coin)
+        bc = BeaconChain(node, key, beacon_asset)
+        bc.load(records)
+        # Different amounts, so a coin paid to another coin's output shows.
+        bc.coins = {(f"{k + 1:064x}", k): {
+            "txid": f"{k + 1:064x}", "vout": k, "atoms": k + 1,
+            "program": bc.epochs[0]["program"].hex(), "epoch": 0,
+            "address": None, "confirmations": 1} for k in range(n)}
+        return node, bc
+
+    def rotate_leaf_accepts(tx, k, coin, src):
+        """What the rotate leaf and its taproot output require of input k."""
+        sig, to, leaf, control = tx.wit.vtxinwit[k].scriptWitness.stack
+        script = AF.BeaconScript(key, src["nonce"])
+        out = tx.vout[2 * k]
+        return (script.program == src["program"] == bytes.fromhex(coin["program"])
+                and leaf == script.rotate
+                and control == script.control_block("rotate")
+                and out.scriptPubKey == b"\x51\x20" + to
+                and bytes(out.nAsset.vchCommitment) == asset_field(beacon_asset)
+                and out.nValue.getAmount() == coin["atoms"]
+                and AF.rotation_verify(key, src["program"], to, sig))
+
+    for n in (1, 2, 4):
+        start = 30_000_000
+        node, bc = chain(n, start)
+        fee = F.fee_atoms(rate, ROTATION_BASE_VSIZE + n * ROTATION_COIN_VSIZE)
+        cost = fee + (n - 1) * (dust + 1)
+        coins = dict(bc.coins)
+        txids = bc.drive(fee_asset)
+        check(f"{n} beacon coins: every epoch is replayed",
+              len(txids) == steps and len(node.sent) == steps)
+
+        covenant = layout = spends_change = True
+        mains, fee_outpoint = [], ("f0" * 32, 0)
+        for e, tx in enumerate(node.sent):
+            inputs = [(f"{i.prevout.hash:064x}", i.prevout.n) for i in tx.vin]
+            batch = [coins[op] for op in inputs[:n]]
+            covenant &= all(rotate_leaf_accepts(tx, k, c, bc.epochs[e])
+                            for k, c in enumerate(batch))
+            spends_change &= len(inputs) == n + 1 and inputs[n] == fee_outpoint
+            values = [o.nValue.getAmount() for o in tx.vout]
+            layout &= (len(tx.vout) == 2 * n + 1
+                       and tx.vout[-1].scriptPubKey == b"" and values[-1] == fee
+                       and values[1:2 * n - 1:2] == [dust + 1] * (n - 1)
+                       and all(bytes(o.nAsset.vchCommitment) == asset_field(fee_asset)
+                               for o in tx.vout[1::2] + tx.vout[-1:]))
+            mains.append(values[2 * n - 1])
+            fee_outpoint = (tx.hash, 2 * n - 1)
+            nxt = bc.epochs[e + 1]["program"].hex()
+            coins = {(tx.hash, 2 * k): dict(c, program=nxt) for k, c in enumerate(batch)}
+        check(f"{n} beacon coins: each output 2k is what the rotate leaf requires",
+              covenant)
+        check(f"{n} beacon coins: the odd outputs between them are minimal", layout)
+        check(f"{n} beacon coins: each rotation pays from the last one's change",
+              spends_change)
+        check(f"{n} beacon coins: the change falls by one rotation's cost, never by half",
+              mains == [start - cost * (e + 1) for e in range(steps)], str(mains))
+        check(f"{n} beacon coins: drive tracks them to the newest epoch's outputs",
+              set(bc.coins) == {(txids[-1], 2 * k) for k in range(n)}
+              and all(c["epoch"] == steps for c in bc.coins.values()))
+
+    # The smallest fee coin `rotation_tx` takes still leaves change above dust.
+    n = 4
+    need = (F.fee_atoms(rate, ROTATION_BASE_VSIZE + n * ROTATION_COIN_VSIZE)
+            + n * (dust + 1))
+    node, bc = chain(n, need)
+    tx = bc.rotation_tx(list(bc.coins.values()), fee_asset)
+    check("the smallest usable fee coin leaves every change output above dust",
+          [o.nValue.getAmount() for o in tx.vout[1::2]] == [dust + 1] * n)
+    node, bc = chain(n, need - 1)
+    try:
+        bc.rotation_tx(list(bc.coins.values()), fee_asset)
+        refused = False
+    except BeaconError:
+        refused = True
+    check("and one atom less is refused", refused)
+
+
 def main():
     for fn in (test_vectors, test_terms, test_amount_strings,
                test_price_freshness_is_two_sided,
@@ -977,6 +1133,7 @@ def main():
                test_attestation_log, test_adaptor, test_dlc,
                test_rate_limiter, test_at_risk_stamp_and_meta,
                test_beacon_chain_incremental_load,
+               test_beacon_rotation_keeps_its_change_whole,
                test_node_batch, test_manage_token_shape):
         fn()
     print(f"\n{PASS} checks passed, {FAIL} failed")

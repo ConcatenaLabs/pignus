@@ -298,8 +298,12 @@ class BeaconChain:
     def rotation_tx(self, coins, fee_asset):
         """The transaction that moves `coins` (all at one epoch) to the next
         epoch's script with the signer's own rotation signature. Beacon coin
-        k is input k and output 2k; the odd outputs between them and the last
-        one are the fee coin's change, which is input n."""
+        k is input k and output 2k, which the rotate leaf requires; it reads no
+        other output. The fee coin is input n. Its change goes whole to output
+        2n - 1, after the last beacon coin, so the next rotation can spend it.
+        Each odd output between two beacon coins only holds its place, at one
+        atom over the dust threshold. Splitting the change evenly over the odd
+        outputs would leave ever smaller coins that nothing gathers again."""
         m, _ = _tf()
         e = coins[0]["epoch"]
         if any(c["epoch"] != e for c in coins) or e + 1 >= len(self.epochs):
@@ -313,8 +317,8 @@ class BeaconChain:
         fee = F.fee_atoms(rate, ROTATION_BASE_VSIZE + n * ROTATION_COIN_VSIZE)
         dust = F.dust_atoms(rate)
         fc = self._fee_coin(fee_asset, fee + n * (dust + 1))
-        change = atoms(fc["amount"]) - fee
-        piece = change // n
+        spacer = dust + 1
+        change = atoms(fc["amount"]) - fee - (n - 1) * spacer
         spk = self._change_spk()
         tx = m.CTransaction()
         tx.nVersion = 2
@@ -325,7 +329,7 @@ class BeaconChain:
             tx.vout.append(m.CTxOut(m.CTxOutValue(c["atoms"]), to_spk,
                                     m.CTxOutAsset(asset_field(self.asset))))
             last = k == n - 1
-            tx.vout.append(m.CTxOut(m.CTxOutValue(change - piece * (n - 1) if last else piece), spk,
+            tx.vout.append(m.CTxOut(m.CTxOutValue(change if last else spacer), spk,
                                     m.CTxOutAsset(asset_field(fee_asset))))
         tx.vout.append(m.CTxOut(m.CTxOutValue(fee), nAsset=m.CTxOutAsset(asset_field(fee_asset))))
         signed = self.node.signrawtransactionwithwallet(tx.serialize().hex())
