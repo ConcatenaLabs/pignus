@@ -462,6 +462,181 @@ def test_offers():
           o8.status == "gone", o8.status)
 
 
+class OfferTerms(StubTerms):
+    debt_asset = "debt"
+
+
+def _unburied_offer(n, confirmations=1, **kw):
+    """A watcher that has polled once and seen one offer's coin, unburied."""
+    w = VaultWatcher(n, min_depth=2, rescan_depth=500, **kw)
+    o = Offer(offer_id="off", terms=OfferTerms(), txid="fund", vout=0,
+              principal=1, collateral=1, expiry=10)
+    o.leaves = {"take": "aa", "refund": "bb"}
+    o.spk = "cc"
+    w.offers["off"] = o
+    w._by_offer[("fund", 0)] = "off"
+    n.utxos[("fund", 0)] = {"value": 2.0, "confirmations": confirmations}
+    w.poll()
+    return w, o
+
+
+def _take_tx(txid, prev, vout, remainder=False):
+    vouts = [{"value": 1.0, "asset": "coll", "scriptPubKey": {"hex": "dd"}}]
+    if remainder:
+        vouts.append({"value": 1.0, "asset": "debt",
+                      "scriptPubKey": {"hex": "cc"}})
+    return {"txid": txid,
+            "vin": [{"txid": prev, "vout": vout,
+                     "txinwitness": ["00", "prog", "aa", "cb"]}],
+            "vout": vouts}
+
+
+def _scan_passed_by(w, n):
+    """Put the forward scan at the tip without it having read the blocks."""
+    w._mark_scanned(n.height)
+
+
+def test_unburied_offer_taken_in_a_block():
+    print("an offer taken in a block before its funding buried is taken")
+    n = StubNode()
+    w, o = _unburied_offer(n)
+    check("the offer is open and unburied",
+          o.status == "open" and o.confirmations == 1,
+          f"{o.status} {o.confirmations}")
+    n.mine(1)
+    h = n.mine(1, txs=[_take_tx("take", "fund", 0)])    # funding block + 2
+    del n.utxos[("fund", 0)]
+    _scan_passed_by(w, n)
+    w.poll()
+    evs = w.drain_events()
+    check("a take the forward scan never read marks it taken, not ghost",
+          o.status == "taken", o.status)
+    check("with one event, naming the take, its block and its vault",
+          [(e["kind"], e["txid"], e["height"], e.get("vault")) for e in evs]
+          == [("taken", "take", h, {"txid": "take", "vout": 0})], str(evs))
+
+    print("a refund in a block before the funding buried is a withdrawal")
+    n = StubNode()
+    w, o = _unburied_offer(n)
+    n.mine(1, txs=[spend_tx("refund", "fund", 0, leaf="bb")])
+    n.mine(1)
+    del n.utxos[("fund", 0)]
+    _scan_passed_by(w, n)
+    w.poll()
+    check("the offer is withdrawn", o.status == "withdrawn", o.status)
+
+    print("refresh_one finds the take too, and the next poll does not repeat it")
+    n = StubNode()
+    w, o = _unburied_offer(n)
+    n.mine(1, txs=[_take_tx("take", "fund", 0)])
+    n.mine(1)
+    del n.utxos[("fund", 0)]
+    w.refresh_one(n.height, offer_id="off")
+    check("the offer is taken without waiting for the forward scan",
+          o.status == "taken", o.status)
+    w.poll()
+    check("the take is reported once",
+          [e["kind"] for e in w.drain_events()] == ["taken"])
+
+    print("a search cut short by the block budget is resumed, not concluded")
+    n = StubNode()
+    w, o = _unburied_offer(n, back_scan_cap=2)
+    n.mine(1, txs=[_take_tx("take", "fund", 0)])
+    n.mine(4)
+    del n.utxos[("fund", 0)]
+    _scan_passed_by(w, n)
+    w.poll()
+    check("the offer is left open while blocks are unread",
+          o.status == "open", o.status)
+    w.poll()
+    w.poll()
+    check("and is taken once the walk reaches the take",
+          o.status == "taken", o.status)
+
+
+def test_unburied_remainder_taken_in_a_block():
+    print("a partial take's remainder, taken in a block before it buried")
+    n = StubNode()
+    w, o = _unburied_offer(n)
+    n.mine(1, txs=[_take_tx("take1", "fund", 0, remainder=True)])
+    del n.utxos[("fund", 0)]
+    _scan_passed_by(w, n)
+    w.poll()
+    check("the offer moves to the remainder, at no confirmations",
+          (o.status, o.txid, o.vout, o.confirmations) == ("open", "take1", 1, 0),
+          f"{o.status} {o.txid}:{o.vout} {o.confirmations}")
+    n.mine(1, txs=[_take_tx("take2", "take1", 1, remainder=True)])
+    n.mine(1)
+    _scan_passed_by(w, n)
+    w.poll()
+    check("a second partial take advances it again",
+          (o.status, o.txid, o.vout) == ("open", "take2", 1),
+          f"{o.status} {o.txid}:{o.vout}")
+    n.mine(1, txs=[_take_tx("take3", "take2", 1)])
+    _scan_passed_by(w, n)
+    w.poll()
+    check("and the take of what is left marks it taken",
+          o.status == "taken", o.status)
+    check("with one event per take and no ghost",
+          [(e["kind"], e["txid"]) for e in w.drain_events()]
+          == [("taken", "take1"), ("taken", "take2"), ("taken", "take3")])
+
+    print("a remainder is searched for above the take that made it")
+    # The walk for the first coin stops AT its take. The remainder's spend is
+    # above that height, so a walk resumed from there would never read it.
+    for restarted in (False, True):
+        n = StubNode()
+        w, o = _unburied_offer(n)
+        h = n.mine(1, txs=[_take_tx("take1", "fund", 0, remainder=True)])
+        n.mine(1)
+        n.mine(1, txs=[_take_tx("take2", "take1", 1)])
+        del n.utxos[("fund", 0)]
+        if restarted:
+            old = o
+            w = VaultWatcher(n, min_depth=2, rescan_depth=500)
+            o = Offer(offer_id="off", terms=OfferTerms(), txid="fund", vout=0,
+                      principal=1, collateral=1, expiry=10, confirmations=1)
+            o.leaves, o.spk = old.leaves, old.spk
+            w.offers["off"] = o
+            w._by_offer[("fund", 0)] = "off"
+        else:
+            _scan_passed_by(w, n)
+        w.poll()
+        how = "after a restart" if restarted else "after a gap in the scan"
+        check(f"the remainder is dated by the take that made it, {how}",
+              (o.txid, o.confirmations, o.last_seen_height, o.scanned_back_to)
+              == ("take1", 0, h, 0),
+              f"{o.txid} {o.confirmations} {o.last_seen_height}")
+        w.poll()
+        check("both takes are found and the offer is taken",
+              o.status == "taken"
+              and [(e["kind"], e["txid"]) for e in w.drain_events()]
+              == [("taken", "take1"), ("taken", "take2")], o.status)
+
+
+def test_evicted_unburied_offer_is_a_cheap_ghost():
+    print("an unburied offer with no spender is still a ghost, and cheaply")
+    for confs, how in ((0, "evicted from the mempool"), (1, "reorged away")):
+        n = StubNode()
+        w, o = _unburied_offer(n, confirmations=confs)
+        if confs:
+            n.reorg_from(n.height)
+        n.mine(1)
+        del n.utxos[("fund", 0)]
+        before = n.calls["getblock"]
+        w.poll()
+        fetched = n.calls["getblock"] - before
+        check(f"a funding {how} is a ghost on the next poll",
+              o.status == "ghost", o.status)
+        check("after a handful of blocks, not the whole rescan depth",
+              fetched <= 5, str(fetched))
+        before = n.calls["getblock"]
+        for _ in range(3):
+            w.poll()
+        check("and no blocks at all once it is one",
+              n.calls["getblock"] == before)
+
+
 def test_rescan_from():
     print("rescan_from cures a gap the backward walk cannot reach")
     # The daemon was down while the loan was liquidated, and came back long
@@ -488,6 +663,34 @@ def test_rescan_from():
     check("and rescanning from the gap names it exactly",
           v.state is State.LIQUIDATED, v.state.value)
     check("at the height it happened", v.spent_height == h, str(v.spent_height))
+
+
+def test_rescan_from_repairs_a_ghost():
+    print("rescan_from repairs an offer already written off as a ghost")
+    for delisted in (False, True):
+        n = StubNode()
+        h = n.mine(1, txs=[_take_tx("take", "fund", 0)])
+        n.mine(30)
+        w = VaultWatcher(n, min_depth=2, rescan_depth=50)
+        o = Offer(offer_id="off", terms=OfferTerms(), txid="fund", vout=0,
+                  principal=1, collateral=1, expiry=10, confirmations=1,
+                  status="ghost", delisted=delisted)
+        o.leaves = {"take": "aa", "refund": "bb"}
+        o.spk = "cc"
+        w.offers["off"] = o
+        w._by_offer[("fund", 0)] = "off"
+        w.poll()
+        check("a ghost is not searched for", o.status == "ghost", o.status)
+        w.rescan_from(h)
+        for _ in range(10):
+            w.poll()
+        check("rescanning from the gap finds its take", o.status == "taken",
+              o.status)
+        check("and the book hears what it was before it was taken",
+              [(e["kind"], e["height"]) for e in w.drain_events()]
+              == [("delisted" if delisted else "open", 0), ("taken", h)])
+        check("with nothing stale kept from before it was a ghost",
+              o.history[-1]["confirmations"] == 0, str(o.history))
 
 
 # --------------------------------------------------------------- explain_exit
@@ -756,7 +959,11 @@ def main():
     for fn in (test_batched_poll, test_node_gone, test_offer_not_ghosted_while_the_scan_is_behind, test_ghost, test_provisional_exit, test_restart,
                test_reorg_after_restart,
                test_bounded_walk, test_failed_block, test_offers,
-               test_rescan_from, test_explain):
+               test_unburied_offer_taken_in_a_block,
+               test_unburied_remainder_taken_in_a_block,
+               test_evicted_unburied_offer_is_a_cheap_ghost,
+               test_rescan_from, test_rescan_from_repairs_a_ghost,
+               test_explain):
         fn()
         print()
     print(f"{PASS} checks passed, {FAIL} failed")

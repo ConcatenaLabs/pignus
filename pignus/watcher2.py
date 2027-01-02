@@ -26,6 +26,7 @@ opening coin has gone is GHOST: its funding was undone, and it is watched in
 case the funding is mined again.
 """
 
+import copy
 import json
 import time
 
@@ -174,6 +175,15 @@ class Chain:
             return None
         return ("block", height, b["hash"])
 
+    def behind(self):
+        """Has a block arrived since this poll read the tip? Such a block is
+        above every height searched here, so what it holds looks gone. A node
+        that will not say counts as a yes: nothing is undone on a guess."""
+        try:
+            return self.node.getblockcount() > self.tip
+        except Exception:                       # noqa: BLE001
+            return True
+
     def block(self, height):
         if height not in self._blocks:
             bh = self.node.getblockhash(height)
@@ -224,6 +234,13 @@ class V2Watcher:
 
     # ---------------------------------------------------------------- loans
 
+    def _put_back(self, rec, kept, n_events):
+        """Undo a rollback this poll cannot finish: the record as it was, and
+        none of the events the rollback queued."""
+        rec.clear()
+        rec.update(kept)
+        del self.events[n_events:]
+
     def _coin_of(self, step):
         return V2.Coin(step["txid"], int(step["vout"]), int(step["amount"]), step["asset"], step["spk"])
 
@@ -236,9 +253,11 @@ class V2Watcher:
         if "opening" not in rec and line:
             rec["opening"] = dict(line[0])
             changed = True
+        before = changed
         # Undo: the newest step first. A step is the transaction that made a
         # coin (or closed the vault); if it has left the chain and the mempool,
         # everything it did is undone with it.
+        kept, n_events = copy.deepcopy(rec), len(self.events)
         while line:
             last = line[-1]
             w = chain.where(last)
@@ -250,6 +269,11 @@ class V2Watcher:
                         rec["opening"]["where"] = dict(place)
                     changed = True
                 break
+            if chain.behind():
+                # The step may be in a block this poll has not read. The next
+                # poll reads it.
+                self._put_back(rec, kept, n_events)
+                return before
             line.pop()
             changed = True
             self.events.append(("undone", rec["loan_id"], last["txid"]))
@@ -314,6 +338,7 @@ class V2Watcher:
         line = rec["line"]
         if "opening" not in rec and line:
             rec["opening"] = dict(line[0])
+        kept, n_events = copy.deepcopy(rec), len(self.events)
         while line:
             w = chain.where(line[-1])
             if w[0] != "gone":
@@ -322,6 +347,12 @@ class V2Watcher:
                 if len(line) == 1 and isinstance(rec.get("opening"), dict):
                     rec["opening"]["where"] = dict(place)
                 break
+            if chain.behind():
+                # A funding and its take can both be in a block this poll has
+                # not read, which is not a funding undone. The next poll reads
+                # it.
+                self._put_back(rec, kept, n_events)
+                return opened
             gone = line.pop()
             if gone.get("event") == "take":
                 rec["taken"] = max(0, int(rec.get("taken", 0)) - 1)
